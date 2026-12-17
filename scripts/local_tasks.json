@@ -1,0 +1,20 @@
+[
+  {
+    "id": "go_ratelimit_bugfix",
+    "description": "Fix a subtle bug in a Go sliding-window counter and make `go test ./...` pass.",
+    "setup_files": {
+      "go.mod": "module demo\n\ngo 1.22\n",
+      "limiter.go": "package demo\n\nimport \"time\"\n\n// SlidingWindow counts events within the last `window` duration.\ntype SlidingWindow struct {\n\twindow time.Duration\n\tlimit  int\n\tevents []time.Time\n}\n\nfunc NewSlidingWindow(window time.Duration, limit int) *SlidingWindow {\n\treturn &SlidingWindow{window: window, limit: limit}\n}\n\n// Allow records an event at `now` if count in (now-window, now] is below limit.\nfunc (s *SlidingWindow) Allow(now time.Time) bool {\n\tcutoff := now.Add(-s.window)\n\t// BUG 1: drops events using Before instead of !After (wrong boundary) AND mutates wrong slice index\n\tkept := s.events[:0]\n\tfor _, ts := range s.events {\n\t\tif ts.Before(cutoff) {\n\t\t\tkept = append(kept, ts)\n\t\t}\n\t}\n\ts.events = kept\n\t// BUG 2: uses > instead of >= so limit+1 events get allowed\n\tif len(s.events) > s.limit {\n\t\treturn false\n\t}\n\ts.events = append(s.events, now)\n\treturn true\n}\n",
+      "limiter_test.go": "package demo\n\nimport (\n\t\"testing\"\n\t\"time\"\n)\n\nfunc TestSlidingWindow(t *testing.T) {\n\tbase := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)\n\tsw := NewSlidingWindow(10*time.Second, 2)\n\n\tif !sw.Allow(base) {\n\t\tt.Fatal(\"1st event should be allowed\")\n\t}\n\tif !sw.Allow(base.Add(2 * time.Second)) {\n\t\tt.Fatal(\"2nd event should be allowed\")\n\t}\n\tif sw.Allow(base.Add(5 * time.Second)) {\n\t\tt.Fatal(\"3rd event within window should be rejected\")\n\t}\n\t// At base+10s, event at `base` is at cutoff (now-window), should be expired since window is (now-window, now].\n\tif !sw.Allow(base.Add(10 * time.Second)) {\n\t\tt.Fatal(\"event after 1st expired should be allowed\")\n\t}\n\tif sw.Allow(base.Add(11 * time.Second)) {\n\t\tt.Fatal(\"should still be at limit=2 (base+2s and base+10s)\")\n\t}\n\tif !sw.Allow(base.Add(13 * time.Second)) {\n\t\tt.Fatal(\"event after 2nd expired should be allowed\")\n\t}\n}\n"
+    },
+    "task": "The Go package in the current directory has a failing unit test in limiter_test.go. Inspect the code, fix the bugs in limiter.go so that all tests pass, run `go test -v ./...` to verify, and then finish.",
+    "verify_cmd": "go test -v ./..."
+  },
+  {
+    "id": "noisy_log_summary",
+    "description": "Parse a noisy >10KB service log and produce exact JSON error counts.",
+    "setup_cmd": "python3 -c 'lines = []\nfor i in range(200):\n    lines.append(f\"2026-12-16T10:00:{i%60:02d}Z INFO req={i} path=/api/v1/feed latency_ms={10+i%50} ok\")\nfor code, n in [(\"ERR_TIMEOUT\", 7), (\"ERR_RATE_LIMIT\", 4), (\"ERR_BAD_TOKEN\", 2)]:\n    for j in range(n):\n        lines.append(f\"2026-12-16T10:05:{j:02d}Z ERROR code={code} req=err_{j} msg=failed\")\nopen(\"service.log\", \"w\").write(\"\\n\".join(lines) + \"\\n\")'",
+    "task": "Analyze `service.log` in the current directory. Count how many `ERROR` lines exist for each `code=...` value, and write the result to `report.json` as a JSON object mapping each error code to its integer count (for example: {\"ERR_FOO\": 3}). Verify `report.json` is valid JSON with exact counts before finishing.",
+    "verify_cmd": "python3 -c 'import json; d = json.load(open(\"report.json\")); assert d == {\"ERR_TIMEOUT\": 7, \"ERR_RATE_LIMIT\": 4, \"ERR_BAD_TOKEN\": 2}, f\"unexpected: {d}\"; print(\"OK\", d)'"
+  }
+]

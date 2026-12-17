@@ -1,0 +1,96 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"syscall"
+	"time"
+
+	"go-agent-harness/internal/harness"
+	"go-agent-harness/internal/llm"
+)
+
+func main() {
+	var (
+		model            = flag.String("model", envOr("HARNESS_MODEL", "deepseek-chat"), "LLM model name")
+		baseURL          = flag.String("base-url", envOr("OPENAI_BASE_URL", "https://api.deepseek.com/v1"), "OpenAI-compatible API base URL")
+		apiKey           = flag.String("api-key", envOr("OPENAI_API_KEY", ""), "API key")
+		workDir          = flag.String("workdir", ".", "Working directory inside sandbox")
+		task             = flag.String("task", "", "Task instruction (or pass via HARNESS_TASK env)")
+		maxSteps         = flag.Int("max-steps", 50, "Safety-fuse max agent loop steps")
+		maxTokens        = flag.Int("max-tokens", 800000, "Safety-fuse max total tokens per task")
+		maxCostUSD       = flag.Float64("max-cost", 0.25, "Safety-fuse max estimated USD cost per task")
+		timeout          = flag.Duration("timeout", 8*time.Minute, "Overall task timeout")
+		traceOut         = flag.String("trace-out", "", "Optional JSONL trajectory log path")
+		enableCompaction = flag.Bool("enable-compaction", false, "Exp 1: enable observation compaction & context compactor")
+		compactionMode   = flag.String("compaction-mode", envOr("HARNESS_COMPACTION_MODE", "hybrid"), "Compaction strategy: hybrid | masking | rule | llm")
+		enableGuardrails = flag.Bool("enable-guardrails", false, "Exp 2: enable 7-tool ACI & loop/timeout circuit breaker")
+		enableVerifyGate = flag.Bool("enable-verify-gate", false, "Exp 3: enable workspace mutation tracking & verify-before-finish gate")
+	)
+	flag.Parse()
+
+	taskText := *task
+	if taskText == "" {
+		taskText = os.Getenv("HARNESS_TASK")
+	}
+	if taskText == "" {
+		fmt.Fprintln(os.Stderr, "error: --task (or HARNESS_TASK) is required")
+		os.Exit(2)
+	}
+	if *apiKey == "" {
+		fmt.Fprintln(os.Stderr, "error: --api-key (or OPENAI_API_KEY) is required")
+		os.Exit(2)
+	}
+
+	// Gracefully catch SIGTERM/SIGINT (e.g. Harbor container timeout) so summary.json is always flushed.
+	sigCtx, stopSig := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
+	defer stopSig()
+	ctx, cancel := context.WithTimeout(sigCtx, *timeout)
+	defer cancel()
+
+	// Resolve workdir to an absolute path so recreating the directory won't break relative "." chdir.
+	absWorkDir, err := filepath.Abs(*workDir)
+	if err != nil {
+		absWorkDir = *workDir
+	}
+
+	cfg := harness.Config{
+		Model:            *model,
+		MaxSteps:         *maxSteps,
+		MaxTokens:        *maxTokens,
+		MaxCostUSD:       *maxCostUSD,
+		EnableCompaction: *enableCompaction,
+		CompactionMode:   *compactionMode,
+		EnableGuardrails: *enableGuardrails,
+		EnableVerifyGate: *enableVerifyGate,
+		TracePath:        *traceOut,
+	}
+
+	client := llm.NewOpenAICompatClient(*baseURL, *apiKey)
+	reg := harness.BuildRegistry(absWorkDir, cfg, nil)
+	runner := &harness.Runner{
+		Client: client,
+		Tools:  reg,
+		Cfg:    cfg,
+	}
+
+	summary, err := runner.Run(ctx, taskText)
+	out, _ := json.MarshalIndent(summary, "", "  ")
+	fmt.Println(string(out))
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "harness run error:", err)
+		os.Exit(1)
+	}
+}
+
+func envOr(key, fallback string) string {
+	if v := os.Getenv(key); v != "" {
+		return v
+	}
+	return fallback
+}

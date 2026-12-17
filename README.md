@@ -1,0 +1,147 @@
+# go-agent-harness
+
+A zero-dependency, production-oriented **Go Agent Runtime / Harness** built from scratch using only the Go standard library, engineered for controlled ablation studies and head-to-head benchmarking on **Harbor + Terminal-Bench 2.0** (real Linux Docker containers).
+
+---
+
+## Key Highlights
+
+- **Zero External Dependencies (`go.mod` = stdlib only)**: Cross-compiles to ~8MB static Linux binaries (`amd64` / `arm64`) that drop straight into any minimal Docker container with zero Python/tmux setup failures.
+- **9-Tool Orthogonal ACI + Schema Contract Test**: Cleanly separated read-only vs mutating tools (`bash`, `finish`, `read_file`, `grep_files`, `glob_files`, `edit_file`, `write_file`, `task_manage`, `todo_write`), enforced by `TestToolSchemaContract` so every parameter always carries explicit `type` + `description`.
+- **5-Layer Onion Execution Middleware**: Declaratively assembled per ablation preset (`ValidateArgs` → `LoopBreaker` → `WorkspaceMutation` → `OutputCompaction` → `Tool.Execute`).
+- **Stateful Persistent Shell + Async Task Pool**:
+  - Single long-lived `bash` process preserving `cd`, exported env vars, and virtualenvs via random-UUID sentinel framing, dual Idle/Hard timeouts, and `Setpgid` + `-pgid SIGKILL` orphan-free cleanup.
+  - `bash(run_in_background=true)` + `task_manage(wait|logs|kill|list)` streaming output directly to `/tmp/harness_tasks/` to prevent OOM on long builds/servers.
+- **Two-Stage KV-Cache-Friendly Context Compaction (`internal/compaction`)**:
+  - **Stage 1 (`ObservationMasking` + Spill-on-Mask)**: Spills old tool observations to `/tmp/harness_spill/` before masking, leaving a lossless disk pointer for on-demand `read_file`/`grep_files` retrieval, gated by batch cooldown to preserve **79%–83.6% KV Prompt Cache hit rate**.
+  - **Stage 2 (`LLMSummary` → `RuleCheckpoint` fallback)**: Compacts atomic `(assistant + tool_calls)` turn groups into a 6-section high-fidelity checkpoint (inspired by Claude Code `/compact`) without ever splitting `tool_call_id` pairs, then automatically re-pins the active `todo_write` checklist.
+- **Battle-Tested Guardrails**: `finish_reason == "length"` truncation guard, Read-Only Stagnation Nudge, Verify-Before-Finish Gate (backed by filesystem mtime/size fingerprinting), exponential backoff HTTP retries, `SIGTERM` graceful flush, and real-time Cache Hit % + USD Cost accounting.
+- **22/22 Race-Detector Unit Tests Passing** (`go test -v -race ./...`).
+
+---
+
+## Architecture
+
+```mermaid
+flowchart TD
+    U[Task Instruction + AGENTS.md] --> L[Agent Loop<br/>internal/harness/loop.go]
+    L --> P[go:embed Prompts<br/>Codex + Terminus-2 + Claude Code]
+    L --> C[Two-Stage Compactor<br/>internal/compaction]
+    C -->|Stage 1: Soft Watermark| M[ObservationMasking<br/>Spill-on-Mask Disk Cache]
+    C -->|Stage 2: Hard Watermark| S[LLMSummary 6-Section Checkpoint<br/>Fallback: RuleCheckpoint + TODO Pin]
+    L --> LLM[OpenAI-Compat LLM Client<br/>Retry + Cache Hit % + Cost USD]
+    L -->|finish / assistant_stop| VG{Verify-Before-Finish Gate<br/>No unverified mutations?}
+    VG -->|Reject| L
+    VG -->|Pass| OUT[summary.json + trace.jsonl]
+    L -->|tool_calls| MW1[1. ValidateArgs Middleware]
+    MW1 --> MW2[2. LoopBreaker Middleware<br/>Error / Repeat / Timeout]
+    MW2 --> MW3[3. WorkspaceMutation Middleware<br/>Dir Fingerprint Snapshot]
+    MW3 --> MW4[4. OutputCompaction Middleware<br/>Head+Tail + Spill >4KB]
+    MW4 --> REG[Tool Registry - 9 ACI Tools]
+    REG --> SH[PersistentShell<br/>Setpgid + Idle/Hard Timeout]
+    REG --> TM[TaskManager<br/>Async Stream-to-Disk Pool]
+    REG --> FS[read/grep/glob/edit/write + todo_write]
+```
+
+---
+
+## Repository Structure
+
+```text
+go-agent-harness/
+├── cmd/harness/main.go                  # CLI entry, SIGTERM flush, budget fuses (--max-steps/--max-tokens/--max-cost)
+├── internal/
+│   ├── llm/client.go                    # OpenAI-compatible client, 3x backoff retry, cache-hit & USD cost estimation
+│   ├── harness/
+│   │   ├── loop.go                      # Core Agent Loop, Verify Gate, truncation guard, stagnation nudge, JSONL trace
+│   │   ├── prompt.go                    # go:embed prompt loader + AGENTS.md/CLAUDE.md auto-discovery
+│   │   ├── prompts/                     # system_base.md, system_guardrails.md
+│   │   └── loop_test.go                 # 17 race unit tests (Schema contract, mutation gate, shell, tasks, guards)
+│   ├── tools/
+│   │   ├── tool.go                      # Tool interface, ToolCallContext, Handler/Middleware onion Chain, Registry
+│   │   ├── middleware.go                # ValidateArgs, LoopBreaker, WorkspaceMutation, OutputCompaction
+│   │   ├── builtin.go                   # bash, finish, read_file, grep_files, glob_files, edit_file, write_file
+│   │   ├── shell_session.go             # Persistent interactive bash (sentinel framing + dual timeout + SIGINT/SIGKILL)
+│   │   ├── task_manager.go              # Async background task pool + task_manage tool
+│   │   └── todo.go                      # In-memory TodoStore + todo_write tool (survives compaction)
+│   └── compaction/
+│       ├── compactor.go                 # Compactor interface, atomic Turn grouping, HybridCompactor
+│       ├── masking.go                   # ObservationMasking with Spill-on-Mask disk cache & KV-cache cooldown
+│       ├── rule_summary.go              # Zero-cost deterministic checkpoint compactor
+│       ├── llm_summary.go               # 6-section LLM summarizer with automatic RuleCheckpoint fallback
+│       ├── prompts/compact.md           # Embedded high-fidelity compaction prompt
+│       └── compactor_test.go            # 5 race unit tests
+├── harbor_adapter/go_harness_agent.py   # Harbor BaseAgent adapter (auto-detects container amd64/arm64 arch)
+├── scripts/
+│   ├── eval_ablation.py                 # Local runner + Harbor job aggregator + automatic Failure Taxonomy
+│   ├── run_harbor_ablation.sh           # 4-group Terminal-Bench 2.0 ablation runner
+│   └── run_head2head_8.sh               # 8-task head-to-head runner (baseline vs go-harness vs terminus-2)
+└── Makefile                             # test, build, build-linux-amd64, build-linux-arm64
+```
+
+---
+
+## Real Terminal-Bench 2.0 Experimental Results (`deepseek-chat`)
+
+All experiments ran inside real Docker containers via **Harbor (`terminal-bench@2.0`)** with identical model (`deepseek-chat`, `temperature=0`) and official third-party Verifiers.
+
+### 1. Head-to-Head vs Official Harbor Reference Agent (`terminus-2`) — 8 Diverse Tasks
+
+Tasks: `fix-git`, `log-summary-date-ranges`, `openssl-selfsigned-cert`, `git-leak-recovery`, `nginx-request-logging`, `regex-log`, `sqlite-db-truncate`, `sanitize-git-repo`.
+
+| System | Pass@1 | Container Exceptions | Wall Time (8 tasks) | Avg Tokens / Task | KV Cache Hit % | Est. Total Cost |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| `go-agent-harness` (`exp0_baseline`) | 5/8 (62.5%) | 0 | 5m 28s | 161,175 | — | ~\$0.26 |
+| `go-agent-harness` (`exp3_full` v2) | 5/8 (62.5%) | 0 | 6m 23s | **121,598** | — | ~\$0.16 |
+| `go-agent-harness` (`exp3_full` v4) | **6/8 (75.0%)** | **0** | **~6m** | ~155k | **79.3% – 83.6%** | **~\$0.18** |
+| Official `terminus-2` (Harbor built-in) | 6/8 (75.0%) | 1 (`tmux` build fail) | 13m 13s | 253,005 | — | ~\$0.55+ |
+
+### 2. Compaction Ablation on Heavy Long-Horizon Tasks (5 Tasks, `tb2_v3`)
+
+| Preset | Avg Total Tokens | Hit 300k Token Cap | Spills | Folds | Per-Step Token Reduction |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| `exp0_baseline` | 240,892 | 3/5 tasks | 0 | 0 | Baseline |
+| `exp3_full` (`HybridCompactor`) | **113,216 (-53%)** | **0/5 tasks** | 57 | 109 | **-59% on `build-pmars` (40 steps vs 27)** |
+
+### 3. Generalization on 10 Brand-New Held-Out Tasks (`heldout10_v5`, Zero Overfitting)
+
+- **Held-out Pass@1**: **3/10 (30.0%)** (`constraints-scheduling` in 8 steps / \$0.0069, `multi-source-data-merger` in 8 steps / \$0.0085, `cancel-async-tasks` in 39 steps)
+- **KV Cache Hit Rate**: **81.1%** across 279 compactions and 192 disk spills
+- **Combined 18-Task Pass@1**: **9/18 (50.0%)** on non-reasoning `deepseek-chat`
+
+---
+
+## Real Trace-Driven Engineering Postmortems
+
+Every major safeguard in this repo came directly from inspecting failing Terminal-Bench 2.0 `trace.jsonl` logs rather than guesswork:
+
+1. **Verify Gate Bypass via `bash` Redirect (`break-filter-js-from-html`)**: Model overwrote `/app/out.html` via `cat > out.html` (`exit_code=0`), fooling the naive Verify Gate into treating a file write as a passing check. **Fix**: Added `WorkspaceMutationMiddleware` taking a lightweight directory fingerprint before/after non-readonly tools.
+2. **Stale Working Directory Inode (`build-pmars`)**: Model deleted and recreated `/app`, causing subsequent `exec.Command` with relative `cmd.Dir="."` to fail with `chdir ENOENT (exit=-1)` on steps 37–40. **Fix**: Resolve absolute `WorkDir` at startup + `safeWorkDir()` recovery check.
+3. **Silent Parameter Alias Drop (`build-cython-ext`)**: Model passed `"timeout": 300` instead of `"timeout_sec": 300`, silently falling back to 60s and killing `pip install`. **Fix**: Support both `timeout_sec` and `timeout` aliases.
+4. **8K Output Truncation Context Poisoning (`regex-log`)**: When `deepseek-chat` hit `finish_reason == "length"` (8,192 tokens of broken JSON), appending that truncated assistant message poisoned the context (+8k/turn, blowing 313k tokens in 11 steps). **Fix**: Intercept `finish_reason == "length"` before appending, drop truncated garbage, inject concise retry hint (stabilized prompt at 4.6k tokens).
+5. **Circuit-Breaker Self-Lockout (`adaptive-rejection-sampler`, `regex-log`)**: Blocking a repeated timeout/success without resetting the streak counter locked the agent out for 13–36 consecutive turns. **Fix**: Reset streak after blocking once + added regression tests.
+6. **Spill-File `cat` Recursion & Analysis Paralysis (`db-wal-recovery`, `git-multibranch`)**: Model ran `cat /tmp/harness_spill/step_15_bash.log` (re-spilling into `step_23_bash.log`), and spent 10 straight read-only turns re-checking unchanged configs. **Fix**: Explicit anti-`cat` spill guidance + `Read-Only Stagnation Guard` nudging after 6 non-mutating turns.
+
+---
+
+## Quick Start
+
+### 1. Run Unit Tests & Build Static Binaries
+```bash
+go test -v -race ./...
+make build build-linux-amd64 build-linux-arm64
+```
+
+### 2. Local Quick Smoke Test (No Docker Required)
+```bash
+export OPENAI_BASE_URL="https://api.deepseek.com/v1"
+export OPENAI_API_KEY="sk-..."
+python3 scripts/eval_ablation.py run --presets exp0_baseline,exp3_full
+```
+
+### 3. Run Harbor + Terminal-Bench 2.0 Head-to-Head
+```bash
+# Requires Docker (e.g. Colima/OrbStack) and Harbor (`uv tool install harbor`)
+OPENAI_API_KEY="sk-..." DEEPSEEK_API_KEY="sk-..." \
+  ./scripts/run_head2head_8.sh h2h8
+```
