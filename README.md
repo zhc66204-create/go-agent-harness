@@ -113,6 +113,8 @@ Tasks: `fix-git`, `log-summary-date-ranges`, `openssl-selfsigned-cert`, `git-lea
 
 ## Real Trace-Driven Engineering Postmortems
 
+> Full v0 → v5 iteration timeline and engineering lessons learned (in Chinese): [docs/ITERATION_NOTES.md](docs/ITERATION_NOTES.md)
+
 Every major safeguard in this repo came directly from inspecting failing Terminal-Bench 2.0 `trace.jsonl` logs rather than guesswork:
 
 1. **Verify Gate Bypass via `bash` Redirect (`break-filter-js-from-html`)**: Model overwrote `/app/out.html` via `cat > out.html` (`exit_code=0`), fooling the naive Verify Gate into treating a file write as a passing check. **Fix**: Added `WorkspaceMutationMiddleware` taking a lightweight directory fingerprint before/after non-readonly tools.

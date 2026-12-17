@@ -1,0 +1,67 @@
+# Agent Harness 实战迭代历程与工程心得（v0 → v5）
+
+这份笔记记录了 `go-agent-harness` 从 200 行极简骨架，在 **Terminal-Bench 2.0** 真实 Linux 容器靶场上，通过不断翻 `trace.jsonl` 归因、修复、复测，最终做到 **18 题 50% Pass@1、8 题正面对打追平官方 `terminus-2`（6/8）且速度 2× / 成本 < 1/3** 的完整踩坑与思考。
+
+---
+
+## 一、演进时间线（v0 → v5）
+
+### v0 → v1：从本地玩具题到真实容器靶场（打破“自测 100%”幻觉）
+- **起点**：写了 200 行纯 Go Agent Loop + 2 道本地自测题，一跑就是 100% 通过。
+- **接上 Terminal-Bench 2.0 后的当头一棒**：按字母排前 5 题直接跑出 `0/5`，但短短几分钟就逼出了在本地玩具题里永远测不出来的生产级问题：
+  1. **孤儿进程泄漏**：`exec.CommandContext` 超时只杀父 shell，子进程占着 stdout 管道导致挂死 → 升级为 `Setpgid: true` + `syscall.Kill(-pgid, SIGKILL)` 进程组强杀 + 2 MiB 内存硬上限缓冲；
+  2. **Verify Gate 被 `bash` 绕过**：`break-filter-js-from-html` 里模型用 `cat > out.html` 改文件（退出码 0），结果门禁把写文件命令误判为“验证通过” → 引入 `WorkspaceMutationMiddleware` 执行前后扫目录指纹（mtime/size）；
+  3. **容器内 TLS 代理证书问题**：最小 Linux 容器缺公司根证书 → 增加 opt-in `HARNESS_TLS_INSECURE=1`。
+
+### v1 → v2：从硬编码 `switch` 到插件化 ACI + 5 层洋葱中间件
+- **痛点**：早期工具全塞在 `switch` 里，且 `read_file`/`edit_file` 参数漏写 `description`，导致模型在真题里 80+ 次退回用 `bash` 敲 `sed`/`cat >`。
+- **改造**：
+  - 抽象 `Tool` 接口（带 `Name / Group / IsReadOnly / Definition / Execute`）+ `Handler/Middleware` 洋葱链；
+  - 补齐正交工具集（`bash`、`finish`、`read_file`、`grep_files`、`glob_files`、`edit_file`、`write_file`），并写下 `TestToolSchemaContract` 守门单测——**任何工具任何参数漏写 `description` 单测直接红**；
+  - 4 组消融实验直接映射成“装配哪几层 Middleware”，消除了满屏 `if enableXXX`。
+- **踩出的真实 Bug**：
+  - `adaptive-rejection-sampler` 触发 `Loop Hits: 36` —— 熔断器拦截超时后没清零 `timeoutStreak`，把模型永久锁死了 36 步；
+  - `build-pmars` 第 37~40 步全 `exit=-1` —— 模型删重建了工作目录，相对路径 `cmd.Dir="."` 指向已删旧 inode；
+  - `build-cython-ext` 模型传了 `"timeout": 300`，代码只认 `"timeout_sec"` 静默丢弃导致 60s 误杀。
+
+### v2 → v3：独立两阶段压缩模块 + 持久化 Shell + 异步后台任务
+- **上下文压缩的认知升级**：
+  - 早期只折叠 `> 256` 字节的单条 `tool` 消息，结果 40 步依然烧掉 17.8 万 Token（$O(N^2)$ 平方膨胀）；
+  - 调研 Claude Code `/compact` 与 OpenHands `Condenser` 后，独立出 `internal/compaction/` 两阶段混合架构：
+    - **Stage 1（Observation Masking + Spill-on-Mask）**：旧观测掩码前先落盘，上下文留磁盘路径指针支持无损回查；
+    - **Stage 2（Turn-level Checkpoint）**：严格按原子 Turn 分组（绝不劈断 `assistant(tool_calls) ↔ tool` 配对），调用 LLM 生成摘要，异常时自动降级到确定性规则摘要；
+    - **KV Prompt Cache 保护**：绝不能每步微改前缀，必须用 **冷却窗口（Cooldown）+ 均摊批量触发**。实测触发 200+ 次压缩后，**DeepSeek KV Cache 命中率依然稳在 79.3% ~ 83.6%**，长链路题总 Token 直降 **53%**。
+- **执行层补齐**：
+  - 用纯 Go 管道 + 随机 UUID 哨兵协议实现 **持久化 Shell Session**（保留 `cd`/环境变量/虚拟环境 + Idle/Hard 双超时），无需像 `terminus-2` 那样在容器里装 `tmux`（`terminus-2` 因此在 `fix-git` 上直接 `RuntimeError` 崩了）；
+  - 增加 `TaskManager`（`bash(run_in_background=true)` + `task_manage`，输出流式直写磁盘防 OOM）和 `todo_write`（纯内存不污染 `/app`，Stage 2 压缩后自动重钉回上下文）。
+
+### v3 → v4：同模型正面打平官方 `terminus-2`（最关键的突破）
+- **8 题正面对打（同模型 `deepseek-chat`）**：v3 拿到 `5/8`，官方 `terminus-2` 拿到 `6/8`。
+- **对比双方 Trace 后的震撼发现**：`terminus-2` 解 `regex-log` 只用 9 步、解 `sqlite-db-truncate` 只用 10 步，而我们磨了 35 步。原因根本不是“步数不够”，而是 3 个精准根因：
+  1. **`finish_reason == "length"` 截断污染**：模型撞 8K 输出上限吐出残缺 JSON，原样塞进历史后每轮暴涨 +8K，11 步烧穿 31.3 万 Token → 拦截 `finish_reason == "length"` 丢弃残缺消息后，下轮 Prompt 直接稳在 4.6k；
+  2. **非思考模型需要显式推理协议**：`terminus-2` 强制每轮先写 `Analysis + Plan`，而原生 Function Calling 下 `deepseek-chat` 经常直接裸吐命令盲试；
+  3. **摘要丢失精确数值**：旧摘要 Prompt 把 `sqlite-db-truncate` 算好的字节偏移和页头十六进制概括掉了，模型压缩完立刻失忆重查。
+- **结果**：抽离 `go:embed` Markdown Prompt（融合 Codex CLI 的 `Autonomy/Verification/Hygiene` + Terminus-2 的 `Analysis/Plan` + Claude Code 的 6 段高保真摘要）并修复 `repeatSuccess` 锁死后，**`sqlite-db-truncate` 直接从 35 步失败翻盘成 `Reward: 1.0`**，8 题总分 **`6/8 (75.0%)` 正式追平官方 `terminus-2`**，且 0 异常、快 2 倍、花费不到 1/3。
+
+### v4 → v5：10 题全新留出集（Held-out）验证与最后收口
+- 为了防止对着 8 道题过拟合，新挑了 10 道从未调过参的 Terminal-Bench 2.0 题跑完，拿到 **3/10**（18 题总计 **9/18 = 50.0% Pass@1**，Cache 命中率 **81.1%**，总花费约 ¥1.5）。
+- 又抓出 2 个极有意思的真实案例并收口：
+  - **`db-wal-recovery` 落盘 `cat` 套娃**：模型看到磁盘缓存指针后直接 `cat /tmp/harness_spill/step_15_bash.log`，结果 >4KB 又触发落盘生成 `step_23_bash.log`，接着再去 `cat step_23_bash.log` → 在落盘提示里明确禁止 `cat`，只准 `read_file` 切片或 `grep_files`；
+  - **`git-multibranch` 过度探索（Analysis Paralysis）**：前 10 步连跑 20 次只读命令反复重查同一批文件、一行不改 → 新增 **Read-Only Stagnation Guard**（连续 6 轮无文件改动自动提醒收敛）+ 按实际美元成本熔断（`--max-cost`）。
+
+---
+
+## 二、6 条最实在的 Agent Harness 工程心得
+
+1. **没有真实容器靶场，你永远不知道自己的 Harness 有多脆弱**
+   本地 2 道自测题 100% 通过掩盖了所有问题；只有真正在 Docker 里跑公开真题、逐行翻失败 Trace，才会抓出 `cmd.Dir` inode 失效、`finish_reason=="length"` 污染、熔断锁死、`cat` 落盘套娃这些真正影响生产稳定性的坑。
+2. **工具集宁缺毋滥，Schema 就是给模型看的 API 文档**
+   从 7 工具扩到 9 工具时，单步 Token 确实肉眼可见地涨了一截；工具越多，模型选错和分心的成本越高。每个工具必须正交、克制，并且用单测守住所有参数的 `description`。
+3. **上下文压缩的核心不是“压得越狠越好”，而是“保 KV Cache + 保精确事实”**
+   每步都改历史前缀会把 Prompt Cache 命中率打成 0%，总费用反而更贵；高水位批量压缩 + 冷却窗口才能稳住 80%+ 缓存命中率。同时，摘要里丢掉一个字节偏移或文件路径，模型就会失忆重查，得不偿失。
+4. **任何护栏/熔断机制都必须防“自锁死”**
+   超时熔断、重复调用熔断、验证门禁，本质都是“给模型一次纠偏信号”，绝不能不重置状态把模型锁死在原地空转几十步。
+5. **对非推理模型，Prompt 里的 `Analysis + Plan` 协议性价比极高**
+   不换更贵的推理模型，仅仅在 System Prompt 里要求每轮调工具前先用 2~4 行写出精确观察与假设，就能让 `deepseek-chat` 从“盲试党”变成“系统排障党”。
+6. **预算保险丝应该按“实际美元成本”算，而不是死卡步数或死卡总 Token**
+   在 80%+ KV Cache 命中率下，30 万 Token 只需要 2~3 毛钱；把 `max_steps` 卡死在 20 或把 `max_tokens` 卡死在 30 万，反而容易把快要做出来的长任务冤杀。
