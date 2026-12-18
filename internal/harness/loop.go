@@ -7,77 +7,94 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"go-agent-harness/internal/compaction"
 	"go-agent-harness/internal/llm"
+	"go-agent-harness/internal/router"
 	"go-agent-harness/internal/termination"
 	"go-agent-harness/internal/tools"
 )
 
 type Config struct {
-	Model              string
-	MaxSteps           int
-	MaxTokens          int           // safety fuse max total tokens (default 800000)
-	MaxCostUSD         float64       // safety fuse max estimated USD cost per task (default 0.25)
-	TaskTimeout        time.Duration // wall-clock budget passed to termination convergence ramp
-	StopMode           string        // "adaptive" (default) | "budget" | "fixed"
-	EnableCompaction   bool
-	CompactionMode     string // "hybrid" (default) | "masking" | "rule" | "llm"
-	EnableGuardrails   bool
-	EnableVerifyGate   bool
-	MaxVerifyRejects   int
-	FoldAfterStep      int
-	FoldTokenThreshold int
-	BashTimeout        time.Duration
-	SpillDir           string
-	TracePath          string
+	Model                  string
+	ReasonModel            string        // reasoning model for auto-routing / hot-swap (default "deepseek-reasoner")
+	ModelMode              string        // "fixed" | "always-reason" | "auto" (empty defaults to "fixed" in unit tests; CLI defaults to "auto")
+	ModelOverrideFile      string        // optional live hot-swap override file polled before each step
+	MaxSteps               int
+	MaxTokens              int           // safety fuse max total tokens (default 800000)
+	MaxCostUSD             float64       // safety fuse max estimated USD cost per task (default 0.25)
+	TaskTimeout            time.Duration // wall-clock budget passed to termination convergence ramp
+	StopMode               string        // "adaptive" (default) | "budget" | "fixed"
+	EnableCompaction       bool
+	CompactionMode         string // "hybrid" (default) | "masking" | "rule" | "llm"
+	EnableGuardrails       bool
+	EnableVerifyGate       bool
+	EnableSubagents        bool   // enable concurrent run_subagents fan-out tool (depth 0 only)
+	MaxSubagentConcurrency int    // max concurrent sub-agents per batch (default 4)
+	SubagentDepth          int    // internal recursion depth counter (0 = root agent)
+	SubagentMode           string // internal: "readonly" | "worker" (when SubagentDepth > 0)
+	SubagentRole           string // internal: role title placed in sub-agent system prompt
+	MaxVerifyRejects       int
+	FoldAfterStep          int
+	FoldTokenThreshold     int
+	BashTimeout            time.Duration
+	SpillDir               string
+	TracePath              string
 }
 
 type TraceEvent struct {
-	Timestamp string `json:"ts"`
-	Step      int    `json:"step"`
-	Event     string `json:"event"`
-	Tool      string `json:"tool,omitempty"`
-	Args      string `json:"args,omitempty"`
-	ExitCode  int    `json:"exit_code,omitempty"`
-	IsError   bool   `json:"is_error,omitempty"`
-	TimedOut  bool   `json:"timed_out,omitempty"`
-	Spilled   bool   `json:"spilled,omitempty"`
-	Mutated   bool   `json:"mutated,omitempty"`
-	BlockedBy string `json:"blocked_by,omitempty"`
-	DurationMs int64 `json:"duration_ms,omitempty"`
-	Tokens    int    `json:"tokens,omitempty"`
-	Note      string `json:"note,omitempty"`
+	Timestamp  string `json:"ts"`
+	Step       int    `json:"step"`
+	Event      string `json:"event"`
+	Model      string `json:"model,omitempty"`
+	Tool       string `json:"tool,omitempty"`
+	Args       string `json:"args,omitempty"`
+	ExitCode   int    `json:"exit_code,omitempty"`
+	IsError    bool   `json:"is_error,omitempty"`
+	TimedOut   bool   `json:"timed_out,omitempty"`
+	Spilled    bool   `json:"spilled,omitempty"`
+	Mutated    bool   `json:"mutated,omitempty"`
+	BlockedBy  string `json:"blocked_by,omitempty"`
+	DurationMs int64  `json:"duration_ms,omitempty"`
+	Tokens     int    `json:"tokens,omitempty"`
+	Note       string `json:"note,omitempty"`
 }
 
 type RunSummary struct {
-	Finished          bool    `json:"finished"`
-	StopReason        string  `json:"stop_reason"`
-	Steps             int     `json:"steps"`
-	PromptTokens      int     `json:"prompt_tokens"`
-	CompletionTokens  int     `json:"completion_tokens"`
-	TotalTokens       int     `json:"total_tokens"`
-	CacheHitTokens    int     `json:"cache_hit_tokens"`
-	CacheMissTokens   int     `json:"cache_miss_tokens"`
-	CacheHitRate      float64 `json:"cache_hit_rate"`
-	EstimatedCostUSD  float64 `json:"estimated_cost_usd"`
-	TruncatedTurns    int     `json:"truncated_turns"`
-	LoopBreakerHits   int     `json:"loop_breaker_hits"`
-	VerifyGateRejects int     `json:"verify_gate_rejects"`
-	SpillCount        int     `json:"spill_count"`
-	FoldCount         int     `json:"fold_count"`
-	TimeoutCount      int     `json:"timeout_count"`
-	DurationMs        int64   `json:"duration_ms"`
-	FinalSummary      string  `json:"final_summary"`
+	Finished          bool                 `json:"finished"`
+	StopReason        string               `json:"stop_reason"`
+	ActiveModel       string               `json:"active_model,omitempty"`
+	ModelSwitches     []router.SwitchEvent `json:"model_switches,omitempty"`
+	Steps             int                  `json:"steps"`
+	PromptTokens      int                  `json:"prompt_tokens"`
+	CompletionTokens  int                  `json:"completion_tokens"`
+	TotalTokens       int                  `json:"total_tokens"`
+	CacheHitTokens    int                  `json:"cache_hit_tokens"`
+	CacheMissTokens   int                  `json:"cache_miss_tokens"`
+	CacheHitRate      float64              `json:"cache_hit_rate"`
+	EstimatedCostUSD  float64              `json:"estimated_cost_usd"`
+	TruncatedTurns    int                  `json:"truncated_turns"`
+	LoopBreakerHits   int                  `json:"loop_breaker_hits"`
+	VerifyGateRejects int                  `json:"verify_gate_rejects"`
+	SpillCount        int                  `json:"spill_count"`
+	FoldCount         int                  `json:"fold_count"`
+	TimeoutCount      int                  `json:"timeout_count"`
+	SubagentCalls     int                  `json:"subagent_calls,omitempty"`
+	DurationMs        int64                `json:"duration_ms"`
+	FinalSummary      string               `json:"final_summary"`
 }
 
-func (s *RunSummary) finalize(model string, start time.Time) {
+func (s *RunSummary) finalize(modRouter *router.Router, start time.Time) {
 	s.DurationMs = time.Since(start).Milliseconds()
 	if s.PromptTokens > 0 {
 		s.CacheHitRate = float64(s.CacheHitTokens) / float64(s.PromptTokens)
 	}
-	s.EstimatedCostUSD = llm.EstimateCostUSD(model, s.CacheHitTokens, s.CacheMissTokens, s.CompletionTokens)
+	if modRouter != nil {
+		s.ActiveModel = modRouter.CurrentModel()
+		s.ModelSwitches = modRouter.Switches()
+	}
 }
 
 type Runner struct {
@@ -85,6 +102,7 @@ type Runner struct {
 	Tools     *tools.Registry
 	Compactor compaction.Compactor
 	Stopper   termination.Stopper
+	Router    *router.Router
 	Cfg       Config
 }
 
@@ -118,7 +136,7 @@ func BuildRegistry(workDir string, cfg Config, onLoopHit func(reason string)) *t
 		reg.Use(tools.WorkspaceMutationMiddleware())
 	}
 	if cfg.EnableCompaction {
-		reg.Use(tools.OutputCompactionMiddleware(4096, cfg.SpillDir))
+		reg.Use(tools.OutputCompactionMiddleware(16384, cfg.SpillDir))
 	}
 	return reg
 }
@@ -153,20 +171,31 @@ func (r *Runner) Run(ctx context.Context, task string) (*RunSummary, error) {
 		defer f.Close()
 		traceFile = f
 	}
+	var traceMu sync.Mutex
 	emit := func(ev TraceEvent) {
 		if traceFile == nil {
 			return
 		}
 		ev.Timestamp = time.Now().Format(time.RFC3339)
 		b, _ := json.Marshal(ev)
+		traceMu.Lock()
 		_, _ = traceFile.Write(append(b, '\n'))
+		traceMu.Unlock()
 	}
 
 	summary := &RunSummary{}
+	var summaryMu sync.Mutex
 	if r.Tools == nil {
 		r.Tools = BuildRegistry(".", r.Cfg, nil)
 	}
 	defer r.Tools.Close()
+	if r.Cfg.EnableSubagents && r.Cfg.SubagentDepth == 0 {
+		tools.RegisterSubagentTool(
+			r.Tools,
+			newSubagentExecutor(r, summary, &summaryMu, emit),
+			r.Cfg.MaxSubagentConcurrency,
+		)
+	}
 	comp := r.Compactor
 	if r.Cfg.EnableCompaction && comp == nil {
 		var err error
@@ -193,10 +222,33 @@ func (r *Runner) Run(ctx context.Context, task string) (*RunSummary, error) {
 		}
 	}
 
-	sysPrompt := buildSystemPrompt(r.Tools.WorkDir, r.Cfg)
+	modRouter := r.Router
+	if modRouter == nil {
+		mMode := router.Mode(r.Cfg.ModelMode)
+		if mMode == "" {
+			mMode = router.ModeFixed
+		}
+		var err error
+		modRouter, err = router.New(router.Config{
+			Mode:            mMode,
+			FastModel:       r.Cfg.Model,
+			ReasonModel:     r.Cfg.ReasonModel,
+			OverrideFile:    r.Cfg.ModelOverrideFile,
+			EscalateOnNudge: true,
+		}, task)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if sw := modRouter.Switches(); len(sw) > 0 {
+		emit(TraceEvent{Step: 0, Event: "model_route", Model: sw[0].To, Note: sw[0].Reason})
+	}
+
+	sysPrompt := buildSystemPrompt(r.Cfg)
+	userPrompt := buildInitialUserPrompt(r.Tools.WorkDir, task, r.Cfg)
 	messages := []llm.Message{
 		{Role: "system", Content: sysPrompt},
-		{Role: "user", Content: task},
+		{Role: "user", Content: userPrompt},
 	}
 
 	hasPassedVerification := false
@@ -207,12 +259,23 @@ func (r *Runner) Run(ctx context.Context, task string) (*RunSummary, error) {
 	for step := 1; step <= r.Cfg.MaxSteps; step++ {
 		summary.Steps = step
 
+		// Live hot-swap check (external override file polled every step).
+		if hot := modRouter.CheckHotOverride(step); hot.Switched {
+			emit(TraceEvent{
+				Step:  step,
+				Event: "model_hot_swap",
+				Model: hot.Model,
+				Note:  fmt.Sprintf("%s -> %s (%s)", hot.From, hot.Model, hot.Reason),
+			})
+		}
+		activeModel := modRouter.CurrentModel()
+
 		// Exp 1: Dedicated pluggable context compaction (masking / rule / llm / hybrid).
 		if r.Cfg.EnableCompaction && comp != nil {
 			cRes, cErr := comp.Compact(ctx, compaction.Context{
 				Step:             step,
 				LastPromptTokens: lastPromptTokens,
-				Model:            r.Cfg.Model,
+				Model:            activeModel,
 			}, messages)
 			if cErr == nil && cRes.Compacted {
 				messages = cRes.Messages
@@ -221,7 +284,7 @@ func (r *Runner) Run(ctx context.Context, task string) (*RunSummary, error) {
 					if todoMD := r.Tools.TodoStore.RenderMarkdown(); todoMD != "" {
 						messages = append(messages, llm.Message{
 							Role:    "user",
-							Content: "[HARNESS PINNED PLAN] Active checklist preserved across compaction:\n" + todoMD,
+							Content: wrapSystemReminder("[HARNESS PINNED PLAN] Active checklist preserved across compaction:\n" + todoMD),
 						})
 					}
 				}
@@ -237,8 +300,8 @@ func (r *Runner) Run(ctx context.Context, task string) (*RunSummary, error) {
 		}
 
 		resp, err := r.Client.Chat(ctx, llm.ChatRequest{
-			Model:       r.Cfg.Model,
-			Messages:    messages,
+			Model:       activeModel,
+			Messages:    llm.SanitizeMessagesForModel(activeModel, messages),
 			Tools:       r.Tools.Definitions(),
 			Temperature: 0,
 		})
@@ -248,26 +311,28 @@ func (r *Runner) Run(ctx context.Context, task string) (*RunSummary, error) {
 			} else {
 				summary.StopReason = "llm_error"
 			}
-			summary.finalize(r.Cfg.Model, start)
-			emit(TraceEvent{Step: step, Event: summary.StopReason, Note: err.Error()})
+			summary.finalize(modRouter, start)
+			emit(TraceEvent{Step: step, Event: summary.StopReason, Model: activeModel, Note: err.Error()})
 			return summary, err
 		}
 
 		lastPromptTokens = resp.Usage.PromptTokens
+		turnHit := resp.Usage.EffectiveCacheHitTokens()
+		turnMiss := resp.Usage.EffectiveCacheMissTokens()
 		summary.PromptTokens += resp.Usage.PromptTokens
 		summary.CompletionTokens += resp.Usage.CompletionTokens
 		summary.TotalTokens += resp.Usage.TotalTokens
-		summary.CacheHitTokens += resp.Usage.EffectiveCacheHitTokens()
-		summary.CacheMissTokens += resp.Usage.EffectiveCacheMissTokens()
+		summary.CacheHitTokens += turnHit
+		summary.CacheMissTokens += turnMiss
+		summary.EstimatedCostUSD += llm.EstimateCostUSD(activeModel, turnHit, turnMiss, resp.Usage.CompletionTokens)
 
 		choice := resp.Choices[0]
-		emit(TraceEvent{Step: step, Event: "assistant_turn", Tokens: resp.Usage.TotalTokens})
+		emit(TraceEvent{Step: step, Event: "assistant_turn", Model: activeModel, Tokens: resp.Usage.TotalTokens})
 
-		currentCost := llm.EstimateCostUSD(r.Cfg.Model, summary.CacheHitTokens, summary.CacheMissTokens, summary.CompletionTokens)
-		if summary.TotalTokens >= r.Cfg.MaxTokens || (r.Cfg.MaxCostUSD > 0 && currentCost >= r.Cfg.MaxCostUSD) {
+		if summary.TotalTokens >= r.Cfg.MaxTokens || (r.Cfg.MaxCostUSD > 0 && summary.EstimatedCostUSD >= r.Cfg.MaxCostUSD) {
 			summary.StopReason = "token_budget_exceeded"
-			summary.finalize(r.Cfg.Model, start)
-			emit(TraceEvent{Step: step, Event: "token_budget_exceeded", Tokens: summary.TotalTokens, Note: fmt.Sprintf("cost=$%.4f", currentCost)})
+			summary.finalize(modRouter, start)
+			emit(TraceEvent{Step: step, Event: "token_budget_exceeded", Model: activeModel, Tokens: summary.TotalTokens, Note: fmt.Sprintf("cost=$%.4f", summary.EstimatedCostUSD)})
 			return summary, nil
 		}
 
@@ -279,7 +344,7 @@ func (r *Runner) Run(ctx context.Context, task string) (*RunSummary, error) {
 			truncMsg := "[HARNESS OUTPUT TRUNCATED] Your previous response hit the max output token limit and was cut off mid-output. Keep each tool call concise, avoid dumping huge inline scripts/regexes in one turn, or split edits into smaller steps."
 			messages = append(messages, llm.Message{
 				Role:    "user",
-				Content: truncMsg,
+				Content: wrapSystemReminder(truncMsg),
 			})
 			emit(TraceEvent{Step: step, Event: "output_truncated", Tokens: resp.Usage.CompletionTokens, Note: truncMsg})
 			continue
@@ -296,7 +361,7 @@ func (r *Runner) Run(ctx context.Context, task string) (*RunSummary, error) {
 				rejectMsg := "[HARNESS VERIFY GATE] You stopped without running a passing read-only verification command (exit_code=0, no file edits) since your last workspace change. Run a verification check via bash and then call finish."
 				messages = append(messages, llm.Message{
 					Role:    "user",
-					Content: rejectMsg,
+					Content: wrapSystemReminder(rejectMsg),
 				})
 				emit(TraceEvent{Step: step, Event: "verify_gate_reject", Tool: "assistant_stop", Note: rejectMsg})
 				continue
@@ -304,7 +369,7 @@ func (r *Runner) Run(ctx context.Context, task string) (*RunSummary, error) {
 			summary.Finished = true
 			summary.StopReason = "assistant_stop"
 			summary.FinalSummary = msg.Content
-			summary.finalize(r.Cfg.Model, start)
+			summary.finalize(modRouter, start)
 			return summary, nil
 		}
 
@@ -344,7 +409,7 @@ func (r *Runner) Run(ctx context.Context, task string) (*RunSummary, error) {
 				summary.Finished = true
 				summary.StopReason = "finish_tool"
 				summary.FinalSummary = finishArgs.Summary
-				summary.finalize(r.Cfg.Model, start)
+				summary.finalize(modRouter, start)
 				emit(TraceEvent{Step: step, Event: "finish", Note: finishArgs.Summary})
 				return summary, nil
 			}
@@ -401,27 +466,46 @@ func (r *Runner) Run(ctx context.Context, task string) (*RunSummary, error) {
 		dec := stopper.Evaluate(termination.TurnSignal{
 			Step:             step,
 			TotalTokens:      summary.TotalTokens,
-			EstimatedCostUSD: llm.EstimateCostUSD(r.Cfg.Model, summary.CacheHitTokens, summary.CacheMissTokens, summary.CompletionTokens),
+			EstimatedCostUSD: summary.EstimatedCostUSD,
 			Elapsed:          time.Since(start),
 			TurnMutated:      turnMutated,
 			HadError:         turnHadError,
 			LoopBlocked:      turnLoopBlocked,
 			NovelAction:      turnNovelAction,
 		})
+		stagnationNudged := false
 		switch dec.Kind {
 		case termination.Stop:
 			summary.StopReason = dec.Reason
-			summary.finalize(r.Cfg.Model, start)
-			emit(TraceEvent{Step: step, Event: dec.Reason, Tokens: summary.TotalTokens, Note: dec.Note})
+			summary.finalize(modRouter, start)
+			emit(TraceEvent{Step: step, Event: dec.Reason, Model: activeModel, Tokens: summary.TotalTokens, Note: dec.Note})
 			return summary, nil
 		case termination.Nudge:
-			messages = append(messages, llm.Message{Role: "user", Content: dec.Note})
-			emit(TraceEvent{Step: step, Event: dec.Reason, Note: dec.Note})
+			messages = append(messages, llm.Message{Role: "user", Content: wrapSystemReminder(dec.Note)})
+			emit(TraceEvent{Step: step, Event: dec.Reason, Model: activeModel, Note: dec.Note})
+			if dec.Reason == "stagnation_nudge" {
+				stagnationNudged = true
+			}
+		}
+
+		// Automatic mid-run hot-swap escalation to reasoning model when stuck/thrashing.
+		if esc := modRouter.EvaluateEscalation(router.EscalationSignal{
+			Step:              step,
+			StagnationNudged:  stagnationNudged,
+			LoopBreakerHits:   summary.LoopBreakerHits,
+			VerifyGateRejects: summary.VerifyGateRejects,
+		}); esc.Switched {
+			emit(TraceEvent{
+				Step:  step,
+				Event: "model_hot_swap",
+				Model: esc.Model,
+				Note:  fmt.Sprintf("%s -> %s (%s)", esc.From, esc.Model, esc.Reason),
+			})
 		}
 	}
 
 	summary.StopReason = "max_steps_reached"
-	summary.finalize(r.Cfg.Model, start)
+	summary.finalize(modRouter, start)
 	emit(TraceEvent{Step: r.Cfg.MaxSteps, Event: "max_steps_reached"})
 	return summary, nil
 }

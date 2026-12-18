@@ -15,11 +15,37 @@ import (
 )
 
 type Message struct {
-	Role       string     `json:"role"`
-	Content    string     `json:"content,omitempty"`
-	ToolCalls  []ToolCall `json:"tool_calls,omitempty"`
-	ToolCallID string     `json:"tool_call_id,omitempty"`
-	Name       string     `json:"name,omitempty"`
+	Role             string     `json:"role"`
+	Content          string     `json:"content,omitempty"`
+	ReasoningContent string     `json:"reasoning_content,omitempty"`
+	ToolCalls        []ToolCall `json:"tool_calls,omitempty"`
+	ToolCallID       string     `json:"tool_call_id,omitempty"`
+	Name             string     `json:"name,omitempty"`
+}
+
+// SanitizeMessagesForModel prepares conversation history for cross-model hot-swapping.
+// Non-reasoning models may reject or mishandle reasoning_content, so we strip it when
+// routing to a non-reasoner model while preserving it for reasoning models.
+func SanitizeMessagesForModel(model string, msgs []Message) []Message {
+	isReasoner := IsReasoningModel(model)
+	out := make([]Message, len(msgs))
+	for i, m := range msgs {
+		if !isReasoner {
+			m.ReasoningContent = ""
+		}
+		out[i] = m
+	}
+	return out
+}
+
+// IsReasoningModel reports whether a model ID is a reasoning/thinking model.
+func IsReasoningModel(model string) bool {
+	m := strings.ToLower(model)
+	return strings.Contains(m, "reasoner") ||
+		strings.Contains(m, "r1") ||
+		strings.HasPrefix(m, "o1") ||
+		strings.HasPrefix(m, "o3") ||
+		strings.HasPrefix(m, "o4")
 }
 
 type ToolCall struct {
@@ -139,7 +165,7 @@ func NewOpenAICompatClient(baseURL, apiKey string) *OpenAICompatClient {
 		BaseURL: strings.TrimRight(baseURL, "/"),
 		APIKey:  apiKey,
 		HTTPClient: &http.Client{
-			Timeout:   90 * time.Second,
+			Timeout:   180 * time.Second,
 			Transport: transport,
 		},
 		MaxRetries: 3,

@@ -242,7 +242,7 @@ func TestObservationCompaction(t *testing.T) {
 	cfg := Config{EnableCompaction: true, SpillDir: t.TempDir()}
 	reg := BuildRegistry(t.TempDir(), cfg, nil)
 
-	_, res := reg.Execute(context.Background(), 1, "bash", `{"command":"python3 -c 'print(\"HEAD_MARKER\"); print(\"line\\n\" * 3000); print(\"TAIL_ERROR_MARKER\")'"}`)
+	_, res := reg.Execute(context.Background(), 1, "bash", `{"command":"python3 -c 'print(\"HEAD_MARKER\"); print(\"line\\n\" * 4000); print(\"TAIL_ERROR_MARKER\")'"}`)
 	if !res.Spilled {
 		t.Fatalf("expected Spilled=true")
 	}
@@ -475,11 +475,36 @@ func TestPromptEmbedAndAgentsMD(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "AGENTS.md"), []byte("Always run pytest -q before finishing."), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	prompt := buildSystemPrompt(dir, Config{EnableGuardrails: true})
-	for _, want := range []string{"Autonomy & Persistence", "Reasoning Protocol", "Evidence-Based Verification", "Runtime & Tool Guidelines", "Always run pytest -q"} {
-		if !strings.Contains(prompt, want) {
+	// 1. System prompt is strictly trusted/static: must NOT contain untrusted repo AGENTS.md or subagent guide when disabled.
+	sysPrompt := buildSystemPrompt(Config{EnableGuardrails: true, EnableSubagents: false})
+	for _, want := range []string{"Autonomy & Persistence", "Reasoning Protocol", "Evidence-Based Verification", "Runtime & Tool Guidelines"} {
+		if !strings.Contains(sysPrompt, want) {
 			t.Fatalf("expected system prompt to contain %q", want)
 		}
+	}
+	if strings.Contains(sysPrompt, "Always run pytest -q") {
+		t.Fatalf("system prompt must NOT inline untrusted AGENTS.md")
+	}
+	if strings.Contains(sysPrompt, "Sub-Agent Delegation") {
+		t.Fatalf("system prompt must NOT include Sub-Agent Delegation when EnableSubagents=false")
+	}
+
+	// 2. When EnableSubagents=true, system prompt includes When to Use / When NOT to Use delegation guide.
+	sysSub := buildSystemPrompt(Config{EnableGuardrails: true, EnableSubagents: true})
+	if !strings.Contains(sysSub, "Sub-Agent Delegation") || !strings.Contains(sysSub, "When NOT to Use") {
+		t.Fatalf("expected Sub-Agent Delegation rules when EnableSubagents=true")
+	}
+
+	// 3. AGENTS.md is isolated into the initial user prompt under <project-instructions>.
+	userPrompt := buildInitialUserPrompt(dir, "fix bug #1", Config{EnableGuardrails: true})
+	if !strings.Contains(userPrompt, `<project-instructions source="AGENTS.md">`) || !strings.Contains(userPrompt, "Always run pytest -q") || !strings.Contains(userPrompt, "<user-task>") {
+		t.Fatalf("expected isolated project-instructions and user-task in user prompt, got: %s", userPrompt)
+	}
+
+	// 4. Readonly sub-agent gets its own isolated system prompt (no root bash/subagent leakage).
+	subSys := buildSystemPrompt(Config{SubagentDepth: 1, SubagentMode: "readonly", SubagentRole: "Explorer"})
+	if !strings.Contains(subSys, "strictly READ-ONLY") || strings.Contains(subSys, "Sub-Agent Delegation") {
+		t.Fatalf("expected isolated readonly sub-agent system prompt, got: %s", subSys)
 	}
 }
 
@@ -497,10 +522,12 @@ func TestReadOnlyStagnationNudge(t *testing.T) {
 			makeToolTurn("8", "bash", `{"command":"echo 8"}`),
 			makeToolTurn("9", "bash", `{"command":"echo 9"}`),
 			makeToolTurn("10", "bash", `{"command":"echo 10"}`),
-			makeToolTurn("11", "finish", `{"summary":"done after nudge"}`),
+			makeToolTurn("11", "bash", `{"command":"echo 11"}`),
+			makeToolTurn("12", "bash", `{"command":"echo 12"}`),
+			makeToolTurn("13", "finish", `{"summary":"done after nudge"}`),
 		},
 	}
-	cfg := Config{Model: "fake", MaxSteps: 15, EnableGuardrails: true}
+	cfg := Config{Model: "fake", MaxSteps: 18, EnableGuardrails: true}
 	runner := &Runner{
 		Client: client,
 		Tools:  BuildRegistry(t.TempDir(), cfg, nil),
@@ -512,13 +539,13 @@ func TestReadOnlyStagnationNudge(t *testing.T) {
 		t.Fatalf("unexpected result: sum=%+v err=%v", sum, err)
 	}
 	foundNudge := false
-	for _, m := range client.reqs[10].Messages {
+	for _, m := range client.reqs[12].Messages {
 		if strings.Contains(m.Content, "[HARNESS PROGRESS NUDGE]") {
 			foundNudge = true
 			break
 		}
 	}
 	if !foundNudge {
-		t.Fatalf("expected [HARNESS PROGRESS NUDGE] in step 11 prompt after 10 read-only turns")
+		t.Fatalf("expected [HARNESS PROGRESS NUDGE] in step 13 prompt after 12 read-only turns")
 	}
 }

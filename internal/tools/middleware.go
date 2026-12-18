@@ -218,7 +218,7 @@ func WorkspaceMutationMiddleware() Middleware {
 // OutputCompactionMiddleware spills oversized tool outputs (> maxInlineBytes) to disk while preserving head + tail.
 func OutputCompactionMiddleware(maxInlineBytes int, spillDir string) Middleware {
 	if maxInlineBytes <= 0 {
-		maxInlineBytes = 4096
+		maxInlineBytes = 16384
 	}
 	if spillDir == "" {
 		spillDir = "/tmp/harness_spill"

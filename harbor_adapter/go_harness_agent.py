@@ -134,6 +134,14 @@ class GoHarnessAgent(BaseAgent):
             env_vars["HARNESS_COMPACTION_MODE"] = os.environ["HARNESS_COMPACTION_MODE"]
         if os.environ.get("HARNESS_STOP_MODE"):
             env_vars["HARNESS_STOP_MODE"] = os.environ["HARNESS_STOP_MODE"]
+        if os.environ.get("HARNESS_MODEL_MODE"):
+            env_vars["HARNESS_MODEL_MODE"] = os.environ["HARNESS_MODEL_MODE"]
+        if os.environ.get("HARNESS_REASON_MODEL"):
+            env_vars["HARNESS_REASON_MODEL"] = os.environ["HARNESS_REASON_MODEL"]
+        if os.environ.get("HARNESS_MODEL_OVERRIDE_FILE"):
+            env_vars["HARNESS_MODEL_OVERRIDE_FILE"] = os.environ["HARNESS_MODEL_OVERRIDE_FILE"]
+        if os.environ.get("HARNESS_ENABLE_SUBAGENTS"):
+            env_vars["HARNESS_ENABLE_SUBAGENTS"] = os.environ["HARNESS_ENABLE_SUBAGENTS"]
 
         await environment.exec(
             command=cmd,

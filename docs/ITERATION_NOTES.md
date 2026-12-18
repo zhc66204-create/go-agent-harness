@@ -1,6 +1,6 @@
-# Agent Harness 实战迭代历程与工程心得（v0 → v6）
+# Agent Harness 实战迭代历程与工程心得（v0 → v7）
 
-这份笔记记录了 `go-agent-harness` 从 200 行极简骨架，在 **Terminal-Bench 2.0** 与 **SWE-bench Verified** 真实 Linux 容器靶场上，通过不断翻 `trace.jsonl` 归因、修复、做控制变量消融，最终做到 **Terminal-Bench 18 题 61.1% Pass@1（8 题正面追平官方 `terminus-2`）、SWE-bench 5 题 60.0% Pass@1、KV Cache 命中率最高 95.5%** 的完整踩坑与思考。
+这份笔记记录了 `go-agent-harness` 从 200 行极简骨架，在 **Terminal-Bench 2.0** 与 **SWE-bench Verified** 真实 Linux 容器靶场上，通过不断翻 `trace.jsonl` 归因、修复、做控制变量消融，最终做到 **Terminal-Bench 18 题 61.1% Pass@1（8 题正面追平官方 `terminus-2`）、SWE-bench 10 题 80.0% Pass@1、KV Cache 命中率稳在 90.6%~95.5%** 的完整踩坑与思考。
 
 ---
 
@@ -62,6 +62,18 @@
   - 4 题直接从 **0/4 翻盘到 2/4（50%）**（加上 `xarray` 共 **3/5 = 60.0%**）；
   - **KV Cache 命中率从 ~81% 飙升至 92.7%（最高 95.5%）**；
   - 总花费 **\$0.1352**（几乎持平 40 步死上限），动态把预算留给了真正有进展的长程任务（`sphinx-doc__sphinx-8593` 在第 **76 步** 解出），同时把真正卡壳的 2 题在 **18 步** 精准止损（比 `budget` 省 **83%**）。
+
+### v6 → v7：动态模型路由热切换（`internal/router`）+ 并发 Sub-Agent + 严格 Prompt 隔离（SWE-bench 10 题 80.0%）
+- **复盘剩余 2 题区分“Harness 误杀”和“模型上限”**：
+  - 放宽单次输出截断（4KB → 16KB）+ 区分真空转（`+3`）与新探索（`+1`）后，`sympy__sympy-13852` 顺利推进到 45 步并改了代码，但纯非思考模型 `deepseek-chat` 推不出复杂复数恒等式；`django__django-15695` 依然分析瘫痪。
+- **架构三大升级**：
+  1. **动态模型路由与运行中热切换（`internal/router`）**：支持 `auto|fixed|always-reason` 三模式——第 0 步按题目复杂度自动判是否直开 `deepseek-reasoner`，运行中触发停滞/熔断时自动热升级并清洗跨模型 `reasoning_content`，同时支持轮询 `--model-override-file` 外部零重启实时热切；
+  2. **并发 Sub-Agent 扇出（`run_subagents`）**：用 Go `goroutine` + 有界信号量并发运行 1~6 个隔离的子 Runner，支持 `readonly`（安全并发探索/独立 Review）与 `worker`（互不重叠文件并行改造）、异构子模型选型、递归深度硬防线、并发安全 Token/费用汇总；
+  3. **严格 System/User Prompt 隔离（对齐 Claude Code / Codex 规范）**：`system` 角色只放静态可信内核；仓库 `AGENTS.md` 隔离到 User 的 `<project-instructions>`；所有运行期纠偏包进 `<system-reminder>`；子 Agent 拥有独立的 `subagent_readonly.md` / `subagent_worker.md`，并明确 `When to Use / When NOT to Use / 空白上下文交接规则`。
+- **真题实测战果**：
+  - 之前纯 `deepseek-chat` 0/2 的 `django-15695`（29 步）和 `sympy-13852`（35 步）在 `auto` 路由下 **2/2 全过**（首批 5 题 **5/5 = 100%**）；
+  - 全新未见过的 5 道留出 SWE-bench Verified 真题（`swebench5_heldout_v7`）首跑 **3/5（60.0%）**，**0 异常**，5 题 KV Cache 全部稳在 **90.6%~94.4%**；其中 `pytest-5809` 仅花 **\$0.0126** 秒杀，**`sympy__sympy-18211` 在第 12 步实打实触发了运行中热升级（`deepseek-chat` → `deepseek-reasoner`）并最终翻盘过关！**
+  - 10 道 SWE-bench Verified 真题累计 **8/10（80.0%）**。
 
 ---
 

@@ -50,6 +50,15 @@ func RegisterStructuredTools(reg *Registry) {
 	reg.Register(&WriteFileTool{WorkDir: reg.WorkDir})
 }
 
+// RegisterReadOnlyTools registers a strictly read-only toolset (read_file, grep_files, glob_files, finish)
+// for safe parallel exploration and independent review sub-agents.
+func RegisterReadOnlyTools(reg *Registry) {
+	reg.Register(&FinishTool{})
+	reg.Register(&ReadFileTool{WorkDir: reg.WorkDir})
+	reg.Register(&GrepFilesTool{WorkDir: reg.WorkDir})
+	reg.Register(&GlobFilesTool{WorkDir: reg.WorkDir})
+}
+
 // RegisterRuntimeTools registers async background task management and structured todo planning tools.
 func RegisterRuntimeTools(reg *Registry, tm *TaskManager, todo *TodoStore) {
 	if tm != nil {

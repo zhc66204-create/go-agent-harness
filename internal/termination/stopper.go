@@ -188,10 +188,10 @@ type AdaptiveStopper struct {
 
 func NewAdaptiveStopper(cfg Config) *AdaptiveStopper {
 	if cfg.StagnationNudgeAt <= 0 {
-		cfg.StagnationNudgeAt = 10
+		cfg.StagnationNudgeAt = 12
 	}
 	if cfg.StagnationStopAt <= 0 {
-		cfg.StagnationStopAt = 18
+		cfg.StagnationStopAt = 28
 	}
 	return &AdaptiveStopper{
 		Budget:            NewBudgetStopper(cfg),
@@ -215,10 +215,10 @@ func (s *AdaptiveStopper) Evaluate(sig TurnSignal) Decision {
 		s.noProgressStreak = 0
 		s.nudgesSent = 0
 	} else if sig.LoopBlocked || !sig.NovelAction {
-		// Thrashing / repeated commands penalize faster (+2).
-		s.noProgressStreak += 2
+		// Thrashing / repeated commands penalize fast (+3 -> stops in ~9-10 turns).
+		s.noProgressStreak += 3
 	} else {
-		// Pure read-only exploration turn (+1).
+		// Novel read-only exploration turn (+1 -> allows up to 28 steps for large-repo investigation).
 		s.noProgressStreak++
 	}
 

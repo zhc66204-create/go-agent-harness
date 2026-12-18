@@ -17,8 +17,11 @@ import (
 
 func main() {
 	var (
-		model            = flag.String("model", envOr("HARNESS_MODEL", "deepseek-chat"), "LLM model name")
-		baseURL          = flag.String("base-url", envOr("OPENAI_BASE_URL", "https://api.deepseek.com/v1"), "OpenAI-compatible API base URL")
+		model             = flag.String("model", envOr("HARNESS_MODEL", "deepseek-chat"), "Fast/default LLM model name")
+		reasonModel       = flag.String("reason-model", envOr("HARNESS_REASON_MODEL", "deepseek-reasoner"), "Reasoning LLM model name for auto-routing / hot-swap")
+		modelMode         = flag.String("model-mode", envOr("HARNESS_MODEL_MODE", "auto"), "Model routing mode: auto | fixed | always-reason")
+		modelOverrideFile = flag.String("model-override-file", envOr("HARNESS_MODEL_OVERRIDE_FILE", "/tmp/harness_model.override"), "Optional file polled every step for live model hot-swap")
+		baseURL           = flag.String("base-url", envOr("OPENAI_BASE_URL", "https://api.deepseek.com/v1"), "OpenAI-compatible API base URL")
 		apiKey           = flag.String("api-key", envOr("OPENAI_API_KEY", ""), "API key")
 		workDir          = flag.String("workdir", ".", "Working directory inside sandbox")
 		task             = flag.String("task", "", "Task instruction (or pass via HARNESS_TASK env)")
@@ -32,6 +35,8 @@ func main() {
 		compactionMode   = flag.String("compaction-mode", envOr("HARNESS_COMPACTION_MODE", "hybrid"), "Compaction strategy: hybrid | masking | rule | llm")
 		enableGuardrails = flag.Bool("enable-guardrails", false, "Exp 2: enable 7-tool ACI & loop/timeout circuit breaker")
 		enableVerifyGate = flag.Bool("enable-verify-gate", false, "Exp 3: enable workspace mutation tracking & verify-before-finish gate")
+		enableSubagents  = flag.Bool("enable-subagents", os.Getenv("HARNESS_ENABLE_SUBAGENTS") == "1", "Enable concurrent sub-agent fan-out tool (run_subagents)")
+		subagentConc     = flag.Int("subagent-concurrency", 4, "Max concurrent sub-agents per batch")
 	)
 	flag.Parse()
 
@@ -61,17 +66,22 @@ func main() {
 	}
 
 	cfg := harness.Config{
-		Model:            *model,
-		MaxSteps:         *maxSteps,
+		Model:             *model,
+		ReasonModel:       *reasonModel,
+		ModelMode:         *modelMode,
+		ModelOverrideFile: *modelOverrideFile,
+		MaxSteps:          *maxSteps,
 		MaxTokens:        *maxTokens,
 		MaxCostUSD:       *maxCostUSD,
 		TaskTimeout:      *timeout,
 		StopMode:         *stopMode,
 		EnableCompaction: *enableCompaction,
 		CompactionMode:   *compactionMode,
-		EnableGuardrails: *enableGuardrails,
-		EnableVerifyGate: *enableVerifyGate,
-		TracePath:        *traceOut,
+		EnableGuardrails:       *enableGuardrails,
+		EnableVerifyGate:       *enableVerifyGate,
+		EnableSubagents:        *enableSubagents,
+		MaxSubagentConcurrency: *subagentConc,
+		TracePath:              *traceOut,
 	}
 
 	client := llm.NewOpenAICompatClient(*baseURL, *apiKey)
