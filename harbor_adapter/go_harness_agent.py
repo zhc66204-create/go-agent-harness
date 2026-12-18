@@ -125,6 +125,8 @@ class GoHarnessAgent(BaseAgent):
         env_vars = {
             "OPENAI_API_KEY": api_key,
             "HARNESS_TASK": instruction,
+            # Avoid Go runtime multi-OS-thread atomic CAS bugs under qemu-x86_64 emulation on Apple Silicon.
+            "GOMAXPROCS": os.environ.get("HARNESS_GOMAXPROCS", "1"),
         }
         if os.environ.get("HARNESS_TLS_INSECURE"):
             env_vars["HARNESS_TLS_INSECURE"] = os.environ["HARNESS_TLS_INSECURE"]
