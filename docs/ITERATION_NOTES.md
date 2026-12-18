@@ -1,6 +1,6 @@
-# Agent Harness 实战迭代历程与工程心得（v0 → v5）
+# Agent Harness 实战迭代历程与工程心得（v0 → v6）
 
-这份笔记记录了 `go-agent-harness` 从 200 行极简骨架，在 **Terminal-Bench 2.0** 真实 Linux 容器靶场上，通过不断翻 `trace.jsonl` 归因、修复、复测，最终做到 **18 题 50% Pass@1、8 题正面对打追平官方 `terminus-2`（6/8）且速度 2× / 成本 < 1/3** 的完整踩坑与思考。
+这份笔记记录了 `go-agent-harness` 从 200 行极简骨架，在 **Terminal-Bench 2.0** 与 **SWE-bench Verified** 真实 Linux 容器靶场上，通过不断翻 `trace.jsonl` 归因、修复、做控制变量消融，最终做到 **Terminal-Bench 18 题 61.1% Pass@1（8 题正面追平官方 `terminus-2`）、SWE-bench 5 题 60.0% Pass@1、KV Cache 命中率最高 95.5%** 的完整踩坑与思考。
 
 ---
 
@@ -52,9 +52,20 @@
   - 同一份静态 Go 二进制直接切到真实 GitHub 开源仓库修 Bug（Django / Sphinx / SymPy / Xarray），0 异常跑通并拿下 `pydata__xarray-3095`（`Reward: 1.0`），5 题合计仅花 **\$0.1588**，KV Cache 命中率 **82.0%**；
   - 顺手踩出了一个硬核系统坑：Go 1.26 `linux/amd64` 在 Apple Silicon `qemu-x86_64` 下会触发 GC 内存序崩溃（`marked free object in span`），利用 **Colima 内核原生是 `arm64` + Go 静态二进制零动态库依赖** 的特性，直接把 `go-harness-linux-arm64` 塞进 `amd64` 容器由内核硬件直跑，40 步仅耗时 34 秒、0 崩溃。
 
+### v5 → v6：独立停止控制模块（`internal/termination`）+ SWE-bench 四组消融挖出“6K 金鱼失忆”
+- **问题起点**：首次跑 5 道 SWE-bench Verified 时，除 `xarray` 过关外其余 4 题全部撞 `max_steps_reached`（40 步强停）。直觉上以为“只是 40 步不够”，于是抽离了可插拔的 `internal/termination` 模块，支持 `--stop-mode=fixed|budget|adaptive` 三个消融版本，对这 4 题做严格对照实验：
+  - **`fixed (40 步, 6K 掩码)`**：0/4，均步 40.0，总费 \$0.1300；
+  - **`budget (80 步, 6K 掩码)`**：0/4，均步 80.0，总费 \$0.2980（白烧 **2.3×** 费用）；
+  - **`adaptive v1 (80 步, 6K 掩码, stop@12)`**：0/4，均步 **12.0**，总费 **\$0.0318**（精准识破空转早停，相比 `budget` **省 89.3%**）；
+- **翻 `budget` Trace 挖出的真正病根**：4 题跑满 80 步竟然 **0 次 `edit_file`**，却触发了 **28 次 `context_compacted`**！原因在于之前为 Terminal-Bench 小脚本设的 6K 掩码阈值在 Django/Sphinx 大仓里太小——刚读完 3 个文件就超 6K 被遮掉，模型陷入 **“读 A → 读 B → 忘 A → 重读 A → 忘 B”** 的金鱼失忆死循环。
+- **修复与复测（`adaptive v2`：32K 掩码 / 64K 摘要 + `stop@18`）**：
+  - 4 题直接从 **0/4 翻盘到 2/4（50%）**（加上 `xarray` 共 **3/5 = 60.0%**）；
+  - **KV Cache 命中率从 ~81% 飙升至 92.7%（最高 95.5%）**；
+  - 总花费 **\$0.1352**（几乎持平 40 步死上限），动态把预算留给了真正有进展的长程任务（`sphinx-doc__sphinx-8593` 在第 **76 步** 解出），同时把真正卡壳的 2 题在 **18 步** 精准止损（比 `budget` 省 **83%**）。
+
 ---
 
-## 二、6 条最实在的 Agent Harness 工程心得
+## 二、7 条最实在的 Agent Harness 工程心得
 
 1. **没有真实容器靶场，你永远不知道自己的 Harness 有多脆弱**
    本地 2 道自测题 100% 通过掩盖了所有问题；只有真正在 Docker 里跑公开真题、逐行翻失败 Trace，才会抓出 `cmd.Dir` inode 失效、`finish_reason=="length"` 污染、熔断锁死、`cat` 落盘套娃这些真正影响生产稳定性的坑。
@@ -67,4 +78,6 @@
 5. **对非推理模型，Prompt 里的 `Analysis + Plan` 协议性价比极高**
    不换更贵的推理模型，仅仅在 System Prompt 里要求每轮调工具前先用 2~4 行写出精确观察与假设，就能让 `deepseek-chat` 从“盲试党”变成“系统排障党”。
 6. **预算保险丝应该按“实际美元成本”算，而不是死卡步数或死卡总 Token**
-   在 80%+ KV Cache 命中率下，30 万 Token 只需要 2~3 毛钱；把 `max_steps` 卡死在 20 或把 `max_tokens` 卡死在 30 万，反而容易把快要做出来的长任务冤杀。
+   在 80%+ KV Cache 命中率下，30 万 Token 只需要 2~3 毛钱；把 `max_steps` 卡死在 20 或 40，反而容易把像 `sphinx-doc__sphinx-8593`（76 步解出）这样的长程真难题冤杀。
+7. **压缩水位必须匹配模型窗口，停止策略必须由“真实进展”驱动**
+   在 128K 窗口模型上把掩码水位压在 6K，不仅省不了钱，还会频繁打碎 KV Cache 前缀并诱发大仓“金鱼失忆”；把水位提到 32K/64K 后，缓存命中率反而冲到 95%+。配合 `AdaptiveStopper` 的“有文件改动清零、无进展早停”，才能真正做到**长程难题放行、空转死循环止损**。

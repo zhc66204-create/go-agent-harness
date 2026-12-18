@@ -11,14 +11,17 @@ import (
 
 	"go-agent-harness/internal/compaction"
 	"go-agent-harness/internal/llm"
+	"go-agent-harness/internal/termination"
 	"go-agent-harness/internal/tools"
 )
 
 type Config struct {
 	Model              string
 	MaxSteps           int
-	MaxTokens          int     // safety fuse max total tokens (default 800000)
-	MaxCostUSD         float64 // safety fuse max estimated USD cost per task (default 0.25)
+	MaxTokens          int           // safety fuse max total tokens (default 800000)
+	MaxCostUSD         float64       // safety fuse max estimated USD cost per task (default 0.25)
+	TaskTimeout        time.Duration // wall-clock budget passed to termination convergence ramp
+	StopMode           string        // "adaptive" (default) | "budget" | "fixed"
 	EnableCompaction   bool
 	CompactionMode     string // "hybrid" (default) | "masking" | "rule" | "llm"
 	EnableGuardrails   bool
@@ -81,6 +84,7 @@ type Runner struct {
 	Client    llm.Client
 	Tools     *tools.Registry
 	Compactor compaction.Compactor
+	Stopper   termination.Stopper
 	Cfg       Config
 }
 
@@ -122,7 +126,7 @@ func BuildRegistry(workDir string, cfg Config, onLoopHit func(reason string)) *t
 func (r *Runner) Run(ctx context.Context, task string) (*RunSummary, error) {
 	start := time.Now()
 	if r.Cfg.MaxSteps <= 0 {
-		r.Cfg.MaxSteps = 50
+		r.Cfg.MaxSteps = 100
 	}
 	if r.Cfg.MaxTokens <= 0 {
 		r.Cfg.MaxTokens = 800000
@@ -171,6 +175,23 @@ func (r *Runner) Run(ctx context.Context, task string) (*RunSummary, error) {
 			return nil, err
 		}
 	}
+	stopper := r.Stopper
+	if stopper == nil {
+		mode := r.Cfg.StopMode
+		if mode == "" && !r.Cfg.EnableGuardrails {
+			mode = "budget"
+		}
+		var err error
+		stopper, err = termination.NewFromMode(mode, termination.Config{
+			MaxSteps:    r.Cfg.MaxSteps,
+			MaxTokens:   r.Cfg.MaxTokens,
+			MaxCostUSD:  r.Cfg.MaxCostUSD,
+			MaxDuration: r.Cfg.TaskTimeout,
+		})
+		if err != nil {
+			return nil, err
+		}
+	}
 
 	sysPrompt := buildSystemPrompt(r.Tools.WorkDir, r.Cfg)
 	messages := []llm.Message{
@@ -181,8 +202,7 @@ func (r *Runner) Run(ctx context.Context, task string) (*RunSummary, error) {
 	hasPassedVerification := false
 	verifyRejects := 0
 	lastPromptTokens := 0
-	budgetWarned := false
-	readOnlyStreak := 0
+	seenCalls := make(map[string]bool)
 
 	for step := 1; step <= r.Cfg.MaxSteps; step++ {
 		summary.Steps = step
@@ -214,16 +234,6 @@ func (r *Runner) Run(ctx context.Context, task string) (*RunSummary, error) {
 					Note:   fmt.Sprintf("[%s] %s", cRes.Strategy, cRes.Note),
 				})
 			}
-		}
-
-		// Soft convergence nudge before hitting max_steps.
-		if !budgetWarned && r.Cfg.MaxSteps >= 8 && r.Cfg.MaxSteps-step == 3 {
-			budgetWarned = true
-			messages = append(messages, llm.Message{
-				Role:    "user",
-				Content: "[HARNESS BUDGET NOTICE] Only 3 steps remain before max_steps. Run your final verification check and call finish.",
-			})
-			emit(TraceEvent{Step: step, Event: "budget_warning", Note: "3 steps remaining"})
 		}
 
 		resp, err := r.Client.Chat(ctx, llm.ChatRequest{
@@ -299,9 +309,17 @@ func (r *Runner) Run(ctx context.Context, task string) (*RunSummary, error) {
 		}
 
 		turnMutated := false
+		turnHadError := false
+		turnLoopBlocked := false
+		turnNovelAction := false
 		for _, tc := range msg.ToolCalls {
 			name := tc.Function.Name
 			args := tc.Function.Arguments
+			callKey := name + "\x00" + strings.TrimSpace(args)
+			if !seenCalls[callKey] {
+				seenCalls[callKey] = true
+				turnNovelAction = true
+			}
 
 			if name == "finish" {
 				// Exp 3: Verify-Before-Finish Gate
@@ -343,6 +361,10 @@ func (r *Runner) Run(ctx context.Context, task string) (*RunSummary, error) {
 			}
 			if strings.HasPrefix(res.BlockedBy, "loop_breaker") {
 				summary.LoopBreakerHits++
+				turnLoopBlocked = true
+			}
+			if res.IsError {
+				turnHadError = true
 			}
 
 			emit(TraceEvent{
@@ -375,19 +397,26 @@ func (r *Runner) Run(ctx context.Context, task string) (*RunSummary, error) {
 			})
 		}
 
-		// Read-Only Stagnation Guard: nudge agent out of analysis paralysis after 6 consecutive non-mutating turns.
-		if r.Cfg.EnableGuardrails {
-			if turnMutated {
-				readOnlyStreak = 0
-			} else {
-				readOnlyStreak++
-				if readOnlyStreak >= 6 {
-					readOnlyStreak = 0
-					nudge := "[HARNESS PROGRESS NUDGE] You have spent 6 consecutive turns inspecting without modifying any files. Stop re-checking already inspected files, commit to a concrete plan, and start implementing and testing now."
-					messages = append(messages, llm.Message{Role: "user", Content: nudge})
-					emit(TraceEvent{Step: step, Event: "stagnation_nudge", Note: nudge})
-				}
-			}
+		// Evaluate pluggable TerminationController (fixed | budget | adaptive).
+		dec := stopper.Evaluate(termination.TurnSignal{
+			Step:             step,
+			TotalTokens:      summary.TotalTokens,
+			EstimatedCostUSD: llm.EstimateCostUSD(r.Cfg.Model, summary.CacheHitTokens, summary.CacheMissTokens, summary.CompletionTokens),
+			Elapsed:          time.Since(start),
+			TurnMutated:      turnMutated,
+			HadError:         turnHadError,
+			LoopBlocked:      turnLoopBlocked,
+			NovelAction:      turnNovelAction,
+		})
+		switch dec.Kind {
+		case termination.Stop:
+			summary.StopReason = dec.Reason
+			summary.finalize(r.Cfg.Model, start)
+			emit(TraceEvent{Step: step, Event: dec.Reason, Tokens: summary.TotalTokens, Note: dec.Note})
+			return summary, nil
+		case termination.Nudge:
+			messages = append(messages, llm.Message{Role: "user", Content: dec.Note})
+			emit(TraceEvent{Step: step, Event: dec.Reason, Note: dec.Note})
 		}
 	}
 

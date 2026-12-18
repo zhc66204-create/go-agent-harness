@@ -89,33 +89,33 @@ type HybridCompactor struct {
 
 func NewHybridCompactor(client llm.Client, spillDir string) *HybridCompactor {
 	ruleFallback := &RuleCheckpointCompactor{
-		TriggerTokens: 24000,
-		TriggerTurns:  24,
-		KeepRecent:    6,
+		TriggerTokens: 64000,
+		TriggerTurns:  45,
+		KeepRecent:    10,
 	}
 	var stage2 Compactor = ruleFallback
 	if client != nil {
 		stage2 = &LLMSummaryCompactor{
 			Client:        client,
 			Fallback:      ruleFallback,
-			TriggerTokens: 24000,
-			TriggerTurns:  24,
-			KeepRecent:    6,
+			TriggerTokens: 64000,
+			TriggerTurns:  45,
+			KeepRecent:    10,
 		}
 	}
 	return &HybridCompactor{
 		Masker: &ObservationMaskingCompactor{
 			SpillDir:      spillDir,
-			TriggerTokens: 6000,
-			TriggerTurns:  8,
-			KeepRecent:    4,
-			MinBytes:      120,
+			TriggerTokens: 32000,
+			TriggerTurns:  24,
+			KeepRecent:    10,
+			MinBytes:      512,
 		},
 		Summarizer:  stage2,
-		HardTokens:  24000,
-		HardTurns:   24,
-		KeepRecent:  6,
-		minCooldown: 5,
+		HardTokens:  64000,
+		HardTurns:   45,
+		KeepRecent:  10,
+		minCooldown: 8,
 	}
 }
 

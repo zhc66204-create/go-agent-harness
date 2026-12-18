@@ -493,10 +493,14 @@ func TestReadOnlyStagnationNudge(t *testing.T) {
 			makeToolTurn("4", "bash", `{"command":"echo 4"}`),
 			makeToolTurn("5", "bash", `{"command":"echo 5"}`),
 			makeToolTurn("6", "bash", `{"command":"echo 6"}`),
-			makeToolTurn("7", "finish", `{"summary":"done after nudge"}`),
+			makeToolTurn("7", "bash", `{"command":"echo 7"}`),
+			makeToolTurn("8", "bash", `{"command":"echo 8"}`),
+			makeToolTurn("9", "bash", `{"command":"echo 9"}`),
+			makeToolTurn("10", "bash", `{"command":"echo 10"}`),
+			makeToolTurn("11", "finish", `{"summary":"done after nudge"}`),
 		},
 	}
-	cfg := Config{Model: "fake", MaxSteps: 10, EnableGuardrails: true}
+	cfg := Config{Model: "fake", MaxSteps: 15, EnableGuardrails: true}
 	runner := &Runner{
 		Client: client,
 		Tools:  BuildRegistry(t.TempDir(), cfg, nil),
@@ -508,13 +512,13 @@ func TestReadOnlyStagnationNudge(t *testing.T) {
 		t.Fatalf("unexpected result: sum=%+v err=%v", sum, err)
 	}
 	foundNudge := false
-	for _, m := range client.reqs[6].Messages {
+	for _, m := range client.reqs[10].Messages {
 		if strings.Contains(m.Content, "[HARNESS PROGRESS NUDGE]") {
 			foundNudge = true
 			break
 		}
 	}
 	if !foundNudge {
-		t.Fatalf("expected [HARNESS PROGRESS NUDGE] in step 7 prompt after 6 read-only turns")
+		t.Fatalf("expected [HARNESS PROGRESS NUDGE] in step 11 prompt after 10 read-only turns")
 	}
 }

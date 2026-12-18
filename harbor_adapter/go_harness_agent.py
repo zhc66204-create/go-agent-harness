@@ -132,6 +132,8 @@ class GoHarnessAgent(BaseAgent):
             env_vars["HARNESS_TLS_INSECURE"] = os.environ["HARNESS_TLS_INSECURE"]
         if os.environ.get("HARNESS_COMPACTION_MODE"):
             env_vars["HARNESS_COMPACTION_MODE"] = os.environ["HARNESS_COMPACTION_MODE"]
+        if os.environ.get("HARNESS_STOP_MODE"):
+            env_vars["HARNESS_STOP_MODE"] = os.environ["HARNESS_STOP_MODE"]
 
         await environment.exec(
             command=cmd,

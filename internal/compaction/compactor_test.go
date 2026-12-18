@@ -206,16 +206,23 @@ func TestHybridTwoStageEscalation(t *testing.T) {
 	client := &stubLLM{reply: "structured summary"}
 	h := NewHybridCompactor(client, t.TempDir())
 
-	// Soft watermark (9 turns, 7000 tokens) -> Stage 1 observation_masking (no LLM call)
-	msgsSoft := buildSyntheticHistory(9, 300)
-	r1, err := h.Compact(context.Background(), Context{Step: 9, LastPromptTokens: 7000, Model: "fake"}, msgsSoft)
+	// Below soft watermark (9 turns, 7000 tokens) -> no compaction (avoids large-repo amnesia)
+	msgsEarly := buildSyntheticHistory(9, 600)
+	r0, err := h.Compact(context.Background(), Context{Step: 9, LastPromptTokens: 7000, Model: "fake"}, msgsEarly)
+	if err != nil || r0.Compacted || client.calls != 0 {
+		t.Fatalf("expected no compaction at 7000 tokens, got r0=%+v err=%v", r0, err)
+	}
+
+	// Soft watermark (25 turns, 35000 tokens) -> Stage 1 observation_masking (no LLM call)
+	msgsSoft := buildSyntheticHistory(25, 600)
+	r1, err := h.Compact(context.Background(), Context{Step: 25, LastPromptTokens: 35000, Model: "fake"}, msgsSoft)
 	if err != nil || !r1.Compacted || r1.Strategy != "observation_masking" || client.calls != 0 {
 		t.Fatalf("expected stage 1 observation_masking, got r1=%+v err=%v llm_calls=%d", r1, err, client.calls)
 	}
 
-	// Hard watermark (25 turns, 25000 tokens) -> Stage 2 llm_summary
-	msgsHard := buildSyntheticHistory(25, 300)
-	r2, err := h.Compact(context.Background(), Context{Step: 25, LastPromptTokens: 25000, Model: "fake"}, msgsHard)
+	// Hard watermark (46 turns, 66000 tokens) -> Stage 2 llm_summary
+	msgsHard := buildSyntheticHistory(46, 600)
+	r2, err := h.Compact(context.Background(), Context{Step: 46, LastPromptTokens: 66000, Model: "fake"}, msgsHard)
 	if err != nil || !r2.Compacted || r2.Strategy != "llm_summary" || client.calls != 1 {
 		t.Fatalf("expected stage 2 llm_summary, got r2=%+v err=%v llm_calls=%d", r2, err, client.calls)
 	}

@@ -22,9 +22,10 @@ func main() {
 		apiKey           = flag.String("api-key", envOr("OPENAI_API_KEY", ""), "API key")
 		workDir          = flag.String("workdir", ".", "Working directory inside sandbox")
 		task             = flag.String("task", "", "Task instruction (or pass via HARNESS_TASK env)")
-		maxSteps         = flag.Int("max-steps", 50, "Safety-fuse max agent loop steps")
+		maxSteps         = flag.Int("max-steps", 100, "Safety-fuse max agent loop steps")
 		maxTokens        = flag.Int("max-tokens", 800000, "Safety-fuse max total tokens per task")
 		maxCostUSD       = flag.Float64("max-cost", 0.25, "Safety-fuse max estimated USD cost per task")
+		stopMode         = flag.String("stop-mode", envOr("HARNESS_STOP_MODE", "adaptive"), "Termination strategy: adaptive | budget | fixed")
 		timeout          = flag.Duration("timeout", 8*time.Minute, "Overall task timeout")
 		traceOut         = flag.String("trace-out", "", "Optional JSONL trajectory log path")
 		enableCompaction = flag.Bool("enable-compaction", false, "Exp 1: enable observation compaction & context compactor")
@@ -64,6 +65,8 @@ func main() {
 		MaxSteps:         *maxSteps,
 		MaxTokens:        *maxTokens,
 		MaxCostUSD:       *maxCostUSD,
+		TaskTimeout:      *timeout,
+		StopMode:         *stopMode,
 		EnableCompaction: *enableCompaction,
 		CompactionMode:   *compactionMode,
 		EnableGuardrails: *enableGuardrails,
