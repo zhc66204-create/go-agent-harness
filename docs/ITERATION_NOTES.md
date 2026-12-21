@@ -1,6 +1,6 @@
-# Agent Harness 实战迭代历程与工程心得（v0 → v7）
+# Agent Harness 实战迭代历程与工程心得（v0 → v8）
 
-这份笔记记录了 `go-agent-harness` 从 200 行极简骨架，在 **Terminal-Bench 2.0** 与 **SWE-bench Verified** 真实 Linux 容器靶场上，通过不断翻 `trace.jsonl` 归因、修复、做控制变量消融，最终做到 **Terminal-Bench 18 题 61.1% Pass@1（8 题正面追平官方 `terminus-2`）、SWE-bench 10 题 80.0% Pass@1、KV Cache 命中率稳在 90.6%~95.5%** 的完整踩坑与思考。
+这份笔记记录了 `go-agent-harness` 从 200 行极简骨架，在 **Terminal-Bench 2.0**、**SWE-bench Verified** 与 **Sierra `tau2-bench`（非代码企业业务客服）** 三大公开基准上，通过不断翻 `trace.jsonl` 归因、修复、做控制变量消融，最终做到 **Terminal-Bench 18 题 61.1%、SWE-bench 10 题 80.0%、`tau2-bench` 9 有效题 77.8%（DB 校验 88.9%）** 的完整踩坑与思考。
 
 ---
 
@@ -74,6 +74,16 @@
   - 之前纯 `deepseek-chat` 0/2 的 `django-15695`（29 步）和 `sympy-13852`（35 步）在 `auto` 路由下 **2/2 全过**（首批 5 题 **5/5 = 100%**）；
   - 全新未见过的 5 道留出 SWE-bench Verified 真题（`swebench5_heldout_v7`）首跑 **3/5（60.0%）**，**0 异常**，5 题 KV Cache 全部稳在 **90.6%~94.4%**；其中 `pytest-5809` 仅花 **\$0.0126** 秒杀，**`sympy__sympy-18211` 在第 12 步实打实触发了运行中热升级（`deepseek-chat` → `deepseek-reasoner`）并最终翻盘过关！**
   - 10 道 SWE-bench Verified 真题累计 **8/10（80.0%）**。
+
+### v7 → v8：从 Coding Agent 迈向通用 Agent Runtime（`--serve-stdio` 接入 Sierra `tau2-bench`）
+- **动机**：验证这套 Go Harness 不止能做 Linux 运维和开源修 Bug，也能无缝支撑**非代码、多轮对话、强 SOP 约束的企业业务 Agent**。
+- **架构落地**：
+  - 新增 `--serve-stdio`（`internal/harness/serve.go`）：通过 NDJSON stdin/stdout 暴露 External-Tool 对话桥接协议（`init` / `step` / `close`），把业务数据库和用户模拟器留在外部（`tau2-bench`），把 LLM 调用、动态模型路由热切、`<system-reminder>` 防循环护栏、压缩与精确费用统计全部留在纯 Go 运行时；
+  - 新增 `tau2_adapter/go_harness_tau_agent.py` + `run_tau2_eval.py`，实现与 Sierra 官方 `llm_agent` 的同模型（`deepseek-chat`）正面 PK。
+- **双域正面对照战果（9 有效题）**：
+  - **电商 Retail（5 题）**：**4/5 (80.0%)**，最终数据库状态校验 **5/5 (100%)**，写操作 **6/6 (100%)**；
+  - **航空 Airline（4 有效题）**：**3/4 (75.0%)**，读操作 **11/11 (100%)**；
+  - **双域合计 7/9（77.8% Pass^1，DB Match 88.9%）**，正面追平 Sierra 官方参考 Agent，全仓 `-race` 单测增至 **29/29 PASS**。
 
 ---
 

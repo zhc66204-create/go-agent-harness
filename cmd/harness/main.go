@@ -37,19 +37,20 @@ func main() {
 		enableVerifyGate = flag.Bool("enable-verify-gate", false, "Exp 3: enable workspace mutation tracking & verify-before-finish gate")
 		enableSubagents  = flag.Bool("enable-subagents", os.Getenv("HARNESS_ENABLE_SUBAGENTS") == "1", "Enable concurrent sub-agent fan-out tool (run_subagents)")
 		subagentConc     = flag.Int("subagent-concurrency", 4, "Max concurrent sub-agents per batch")
+		serveStdio       = flag.Bool("serve-stdio", false, "Run in External-Tool Conversational Mode over NDJSON stdin/stdout (e.g. tau2-bench)")
 	)
 	flag.Parse()
 
+	if *apiKey == "" {
+		fmt.Fprintln(os.Stderr, "error: --api-key (or OPENAI_API_KEY) is required")
+		os.Exit(2)
+	}
 	taskText := *task
 	if taskText == "" {
 		taskText = os.Getenv("HARNESS_TASK")
 	}
-	if taskText == "" {
+	if !*serveStdio && taskText == "" {
 		fmt.Fprintln(os.Stderr, "error: --task (or HARNESS_TASK) is required")
-		os.Exit(2)
-	}
-	if *apiKey == "" {
-		fmt.Fprintln(os.Stderr, "error: --api-key (or OPENAI_API_KEY) is required")
 		os.Exit(2)
 	}
 
@@ -85,6 +86,18 @@ func main() {
 	}
 
 	client := llm.NewOpenAICompatClient(*baseURL, *apiKey)
+	if *serveStdio {
+		runner := &harness.Runner{
+			Client: client,
+			Cfg:    cfg,
+		}
+		if err := runner.ServeStdio(ctx, os.Stdin, os.Stdout); err != nil {
+			fmt.Fprintln(os.Stderr, "harness serve-stdio error:", err)
+			os.Exit(1)
+		}
+		return
+	}
+
 	reg := harness.BuildRegistry(absWorkDir, cfg, nil)
 	runner := &harness.Runner{
 		Client: client,

@@ -1,6 +1,6 @@
 # go-agent-harness
 
-A zero-dependency, production-oriented **Go Agent Runtime / Harness** built from scratch using only the Go standard library, engineered for controlled ablation studies and head-to-head benchmarking on **Harbor + Terminal-Bench 2.0** (real Linux Docker containers).
+A zero-dependency, production-oriented **Go Agent Runtime / Harness** built from scratch using only the Go standard library, engineered for controlled ablation studies and cross-domain benchmarking across **Terminal-Bench 2.0** (Linux/DevOps), **SWE-bench Verified** (large-repo bug fixing), and **Sierra τ-bench / `tau2-bench`** (enterprise Retail & Airline SOP customer service).
 
 ---
 
@@ -19,7 +19,8 @@ A zero-dependency, production-oriented **Go Agent Runtime / Harness** built from
 - **Dynamic Model Router & Live Hot-Swapping (`internal/router`)**: Supports `--model-mode=auto|fixed|always-reason` — classifies task complexity at step 0 (`deepseek-chat` vs `deepseek-reasoner`), auto-escalates mid-trajectory on stagnation/loop-breaker hits with cross-model `reasoning_content` sanitization, and polls `--model-override-file` every step for live zero-restart hot-swapping with exact per-model USD cost accounting.
 - **Concurrent Sub-Agent Fan-Out (`run_subagents`)**: Pure-Go `goroutine` + bounded semaphore execution of 1–6 isolated child Runners per turn (`readonly` exploration/review vs `worker` disjoint-file editing), heterogeneous per-subtask model selection (`fast` vs `reason`), hard recursion-depth guard, and thread-safe token/cost rollup into parent `RunSummary`.
 - **Strict System/User Prompt Isolation**: Static trusted `system` prefix (preserving **90.6%–95.5% KV Cache hit rate**), untrusted repo `AGENTS.md`/`CLAUDE.md` isolated in `<project-instructions>`, dynamic harness nudges wrapped in `<system-reminder>`, and dedicated `subagent_readonly.md` / `subagent_worker.md` prompts.
-- **28/28 Race-Detector Unit Tests Passing** (`go test -v -race ./...`).
+- **External-Tool Conversational Mode (`--serve-stdio`)**: Runs the same Go runtime over NDJSON stdin/stdout so external multi-turn business environments (e.g. **Sierra `tau2-bench`** Retail & Airline) can delegate LLM calls, dynamic routing/hot-swap, loop-breaking, prompt isolation, and cost tracking to `go-harness` while executing domain APIs against their own database.
+- **29/29 Race-Detector Unit Tests Passing** (`go test -v -race ./...`).
 
 ---
 
@@ -57,10 +58,12 @@ go-agent-harness/
 │   ├── llm/client.go                    # OpenAI-compatible client, 3x backoff retry, cache-hit & USD cost estimation
 │   ├── harness/
 │   │   ├── loop.go                      # Core Agent Loop, Verify Gate, truncation guard, <system-reminder>, JSONL trace
+│   │   ├── serve.go                     # External-Tool Conversational Mode (--serve-stdio NDJSON bridge for tau2-bench)
 │   │   ├── subagent.go                  # Isolated child Runner executor, recursion guard, thread-safe telemetry rollup
 │   │   ├── prompt.go                    # go:embed static system prompts + isolated <project-instructions> user builder
-│   │   ├── prompts/                     # system_base.md, system_guardrails.md, system_subagents.md, subagent_*.md
+│   │   ├── prompts/                     # system_base.md, system_guardrails.md, system_subagents.md, system_conversational.md, subagent_*.md
 │   │   ├── loop_test.go                 # 17 race unit tests (Schema contract, prompt isolation, shell, tasks, guards)
+│   │   ├── serve_test.go                # NDJSON conversational bridge unit test
 │   │   └── subagent_test.go             # Concurrent goroutine fan-out + heterogeneous model + race rollup test
 │   ├── tools/
 │   │   ├── tool.go                      # Tool interface, ToolCallContext, Handler/Middleware onion Chain, Registry
@@ -84,6 +87,9 @@ go-agent-harness/
 │       ├── stopper.go                   # Pluggable Stopper interface: fixed | budget | adaptive (stagnation early-stop)
 │       └── stopper_test.go              # 3 race unit tests
 ├── harbor_adapter/go_harness_agent.py   # Harbor BaseAgent adapter (auto-detects container amd64/arm64 arch)
+├── tau2_adapter/
+│   ├── go_harness_tau_agent.py          # Sierra tau2-bench HalfDuplexAgent adapter over --serve-stdio
+│   └── run_tau2_eval.py                 # Head-to-head retail/airline runner (go_harness vs official llm_agent)
 ├── scripts/
 │   ├── eval_ablation.py                 # Local runner + Harbor job aggregator + automatic Failure Taxonomy
 │   ├── run_harbor_ablation.sh           # 4-group Terminal-Bench 2.0 ablation runner
@@ -142,6 +148,18 @@ Tasks: `django__django-15098`, `django__django-15695`, `sphinx-doc__sphinx-8593`
   - `sympy__sympy-13798`: **PASS** (27 steps, classified `score=7` → `deepseek-reasoner`, 94.0% cache)
   - `sympy__sympy-18211`: **PASS** (42 steps, **live mid-run hot-swap** at step 12: `deepseek-chat` → `deepseek-reasoner` on `stagnation_nudge`, 90.6% cache)
 - **Apple Silicon Systems Trick**: Running `CGO_ENABLED=0 GOARCH=arm64` static binary inside `linux/amd64` SWE-bench containers bypasses `qemu-x86_64` Go 1.26 GC emulation bugs and runs natively on the Colima `arm64` Linux kernel at full hardware speed (0 crashes).
+
+### 5. Non-Coding Enterprise SOP Validation on Sierra `tau2-bench` (Retail + Airline, `deepseek-chat`)
+
+Using `--serve-stdio` + `tau2_adapter/go_harness_tau_agent.py`, the exact same compiled Go binary runs head-to-head against Sierra's official `llm_agent` on multi-turn customer-service SOP domains with deterministic database-state verification:
+
+| Domain | Agent | Valid Tasks Pass^1 | Final DB Match | Key Action Accuracy |
+| :--- | :--- | :---: | :---: | :---: |
+| **Retail (5 tasks)** | **`go-agent-harness` (`--serve-stdio`)** | **4/5 (80.0%)** | **5/5 (100.0%)** | Write Actions **6/6 (100%)** |
+| **Retail (5 tasks)** | Sierra Official `llm_agent` | 4/5 (80.0%) | 5/5 (100.0%) | — |
+| **Airline (4 valid tasks)** | **`go-agent-harness` (`--serve-stdio`)** | **3/4 (75.0%)** | **3/4 (75.0%)** | Read Actions **11/11 (100%)** |
+| **Airline (4 valid tasks)** | Sierra Official `llm_agent` | 3/4 (75.0%) | 3/4 (75.0%) | — |
+| **Combined (9 valid tasks)** | **`go-agent-harness` vs Official `llm_agent`** | **7/9 (77.8%) Tied** | **8/9 (88.9%)** | ~16.5s avg/task |
 
 ---
 
