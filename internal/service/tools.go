@@ -9,11 +9,12 @@ import (
 	"go-agent-harness/internal/llm"
 )
 
-// LocalToolNames lists the 3 deterministic Go customer-service tools.
+// LocalToolNames lists the deterministic Go customer-service tools.
 var LocalToolNames = map[string]bool{
 	"policy_check_action": true,
 	"calc_service_math":   true,
 	"service_checklist":   true,
+	"rank_options":        true,
 }
 
 // LocalToolDefinitions returns OpenAI tool definitions for the requested bound tool names.
@@ -32,6 +33,9 @@ func LocalToolDefinitions(boundNames []string) []llm.ToolDef {
 	if allow["service_checklist"] {
 		out = append(out, serviceChecklistDef())
 	}
+	if allow["rank_options"] {
+		out = append(out, rankOptionsDef())
+	}
 	return out
 }
 
@@ -44,6 +48,8 @@ func ExecuteLocalTool(ledger *Ledger, name, rawArgs string) (string, bool) {
 		return execCalcServiceMath(ledger, rawArgs), true
 	case "service_checklist":
 		return execServiceChecklist(ledger, rawArgs), true
+	case "rank_options":
+		return execRankOptions(rawArgs), true
 	default:
 		return "", false
 	}
@@ -243,7 +249,7 @@ func execPolicyCheck(ledger *Ledger, rawArgs string) string {
 			notes = append(notes, fmt.Sprintf("cabin=%s insurance=%s", res.Cabin, res.Insurance))
 
 			if !within24 && !isBusiness && !hasInsCovered && !airlineCancelled {
-				violations = append(violations, "CANCELLATION DENIED BY POLICY: none of the 4 conditions met (not within 24h, not business cabin, not airline-cancelled, and not covered by travel insurance for health/weather). Do NOT call cancel_reservation.")
+				violations = append(violations, fmt.Sprintf("NOT YET ELIGIBLE FOR CANCELLATION: >24h, cabin=%s (not business), insurance=%s. IMPORTANT: get_reservation_details does NOT show live flight status — check if any flight in %v was cancelled by the airline first! If airline-cancelled, re-check with airline_cancelled=true; otherwise DENY politely and do NOT call cancel_reservation.", res.Cabin, res.Insurance, res.FlightNumbers))
 			}
 		}
 
@@ -531,4 +537,146 @@ func execServiceChecklist(ledger *Ledger, rawArgs string) string {
 		"pending_count": pending,
 	})
 	return string(b)
+}
+
+func rankOptionsDef() llm.ToolDef {
+	return llm.ToolDef{
+		Type: "function",
+		Function: llm.FunctionDef{
+			Name:        "rank_options",
+			Description: "General-purpose deterministic filter & sort tool for any list of candidate options (e.g. flight itineraries by total_price or departure time, product variants by price, plans by cost). Always use when the user asks for the 'cheapest', 'most expensive', 'earliest', or 'latest' option among 3+ candidates.",
+			Parameters: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"items": map[string]any{
+						"type":        "array",
+						"description": "List of candidate option objects to filter and rank (each object should include an identifier/label and the sort_by field).",
+						"items": map[string]any{
+							"type": "object",
+						},
+					},
+					"sort_by": map[string]any{
+						"type":        "string",
+						"description": "Field name to sort by (supports numeric values like 'price'/'total_price' and lexicographic strings like 'departure_time').",
+					},
+					"order": map[string]any{
+						"type":        "string",
+						"description": "Sort direction: 'asc' (default, cheapest/earliest first) or 'desc' (highest/latest first).",
+					},
+					"filters": map[string]any{
+						"type":        "object",
+						"description": "Optional exact-match key-value filters applied before sorting (e.g. {\"available\": true}).",
+					},
+					"top_k": map[string]any{
+						"type":        "integer",
+						"description": "Maximum number of top-ranked items to return (default 5).",
+					},
+				},
+				"required": []string{"items", "sort_by"},
+			},
+		},
+	}
+}
+
+func execRankOptions(rawArgs string) string {
+	var in struct {
+		Items   []map[string]any `json:"items"`
+		SortBy  string           `json:"sort_by"`
+		Order   string           `json:"order"`
+		Filters map[string]any   `json:"filters"`
+		TopK    int              `json:"top_k"`
+	}
+	if err := json.Unmarshal([]byte(rawArgs), &in); err != nil {
+		return fmt.Sprintf(`{"error":"invalid args: %v"}`, err)
+	}
+	if len(in.Items) == 0 {
+		return `{"error":"items must be non-empty"}`
+	}
+	if in.TopK <= 0 {
+		in.TopK = 5
+	}
+	desc := strings.EqualFold(strings.TrimSpace(in.Order), "desc")
+
+	// 1. Apply optional exact-match filters (case-insensitive for strings).
+	filtered := make([]map[string]any, 0, len(in.Items))
+	for _, item := range in.Items {
+		keep := true
+		for fk, fv := range in.Filters {
+			iv, exists := item[fk]
+			if !exists {
+				keep = false
+				break
+			}
+			if !strings.EqualFold(strings.TrimSpace(fmt.Sprintf("%v", iv)), strings.TrimSpace(fmt.Sprintf("%v", fv))) {
+				keep = false
+				break
+			}
+		}
+		if keep {
+			filtered = append(filtered, item)
+		}
+	}
+
+	// 2. Deterministic stable sort (numeric comparison when both values are numbers, else lexicographic).
+	sort.SliceStable(filtered, func(i, j int) bool {
+		vi, okI := toFloat(filtered[i][in.SortBy])
+		vj, okJ := toFloat(filtered[j][in.SortBy])
+		if okI && okJ {
+			if desc {
+				return vi > vj
+			}
+			return vi < vj
+		}
+		si := strings.ToLower(fmt.Sprintf("%v", filtered[i][in.SortBy]))
+		sj := strings.ToLower(fmt.Sprintf("%v", filtered[j][in.SortBy]))
+		if desc {
+			return si > sj
+		}
+		return si < sj
+	})
+
+	limit := len(filtered)
+	if limit > in.TopK {
+		limit = in.TopK
+	}
+	ranked := make([]map[string]any, 0, limit)
+	for i := 0; i < limit; i++ {
+		cp := make(map[string]any, len(filtered[i])+1)
+		for k, v := range filtered[i] {
+			cp[k] = v
+		}
+		cp["_rank"] = i + 1
+		ranked = append(ranked, cp)
+	}
+
+	b, _ := json.Marshal(map[string]any{
+		"sort_by":        in.SortBy,
+		"order":          map[bool]string{true: "desc", false: "asc"}[desc],
+		"matched_count":  len(filtered),
+		"returned_count": len(ranked),
+		"best":           firstOrNil(ranked),
+		"ranked":         ranked,
+	})
+	return string(b)
+}
+
+func toFloat(v any) (float64, bool) {
+	switch x := v.(type) {
+	case float64:
+		return x, true
+	case int:
+		return float64(x), true
+	case json.Number:
+		f, err := x.Float64()
+		return f, err == nil
+	default:
+		return 0, false
+	}
+}
+
+func firstOrNil(items []map[string]any) any {
+	if len(items) == 0 {
+		return nil
+	}
+	return items[0]
 }

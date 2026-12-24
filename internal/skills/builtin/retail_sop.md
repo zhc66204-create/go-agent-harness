@@ -2,7 +2,7 @@
 name: retail-sop
 description: Retail order authentication, pending order modification/cancellation, delivered order return/exchange, and deterministic variant lookup SOP.
 triggers: ["retail", "pending order", "delivered order", "exchange_delivered_order_items", "return_delivered_order_items"]
-tools: ["policy_check_action", "calc_service_math", "service_checklist"]
+tools: ["policy_check_action", "calc_service_math", "service_checklist", "rank_options"]
 ---
 # Retail Customer-Service SOP
 
@@ -11,8 +11,9 @@ tools: ["policy_check_action", "calc_service_math", "service_checklist"]
 
 ## 2. Orthogonal Tool Boundaries
 - **Standard arithmetic** (exchange price differences, totals): use the environment's `calculate` tool directly.
-- **`calc_service_math(kind="find_variant")`**: when `get_product_details` returns many variants, use `find_variant` with `product_id` + desired `options` (e.g. `{"color":"blue","size":"L"}`) to deterministically locate the exact `available=true` `item_id` and price — prevents mixing up `item_id`s across multi-item exchanges!
-- **`policy_check_action`**: call once before a write action if you need to verify order status, cancel reason, or gift card balance.
+- **`rank_options`**: when the user asks for the cheapest/most expensive available product option among 3+ variants, pass them to `rank_options(filters={"available":true}, sort_by="price", order="asc")`.
+- **`calc_service_math(kind="find_variant")`**: use ONLY when a product has 10+ variants and you need to match multi-attribute options cleanly. Do not call it repeatedly on simple products.
+- **`policy_check_action`**: call at most once before a write action if you need to verify order status or gift card balance.
 - **`service_checklist`**: use when the user asks for **2+ separate orders/actions** (e.g., address change + return + exchange) so nothing is missed.
 
 ## 3. One-Shot Mutation Rule

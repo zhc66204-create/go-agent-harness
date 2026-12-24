@@ -24,8 +24,8 @@ func TestBuiltinSkillsLoadMatchAndOverride(t *testing.T) {
 
 	// Auto-match airline policy
 	skAir := reg.Match("As an airline agent, handle basic economy reservations, checked bag allowance, and travel certificate compensation.")
-	if skAir == nil || skAir.Name != "airline-sop" || len(skAir.Tools) != 3 {
-		t.Fatalf("expected airline-sop with 3 tools, got %+v", skAir)
+	if skAir == nil || skAir.Name != "airline-sop" || len(skAir.Tools) != 4 {
+		t.Fatalf("expected airline-sop with 4 tools, got %+v", skAir)
 	}
 
 	// Auto-match retail policy

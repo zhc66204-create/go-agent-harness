@@ -97,6 +97,7 @@ def main() -> None:
     parser.add_argument("--agent-llm", default="deepseek/deepseek-chat")
     parser.add_argument("--user-llm", default="deepseek/deepseek-chat")
     parser.add_argument("--task-split", default=None, choices=["train", "test", "base"])
+    parser.add_argument("--task-ids", default=None, help="Optional comma-separated task IDs (e.g. '15,39')")
     parser.add_argument("--num-tasks", type=int, default=20)
     parser.add_argument("--num-trials", type=int, default=1)
     parser.add_argument("--max-concurrency", type=int, default=5)
@@ -127,7 +128,9 @@ def main() -> None:
     os.environ["HARNESS_TRACE_DIR"] = str(go_trace_dir)
 
     task_ids = None
-    if args.task_split:
+    if args.task_ids:
+        task_ids = [t.strip() for t in args.task_ids.split(",") if t.strip()]
+    elif args.task_split:
         split_file = TAU2_ROOT / "data" / "tau2" / "domains" / args.domain / "split_tasks.json"
         splits = json.loads(split_file.read_text(encoding="utf-8"))
         task_ids = splits[args.task_split][: args.num_tasks] if args.num_tasks else splits[args.task_split]

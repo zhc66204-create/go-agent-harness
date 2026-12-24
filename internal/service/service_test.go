@@ -13,10 +13,10 @@ func TestAirlinePolicyCheckAndBaggageMath(t *testing.T) {
 	l.IngestToolOutput("get_user_details", `{"user_id":"u1","membership":"gold","payment_methods":{"gift_card_low":{"source":"gift_card","amount":50},"gift_card_high":{"source":"gift_card","amount":250}}}`)
 	l.IngestToolOutput("get_reservation_details", `{"reservation_id":"Q69X3R","user_id":"u1","cabin":"basic_economy","created_at":"2024-05-10T10:00:00","insurance":"no","passengers":[{"first_name":"A"}]}`)
 
-	// 1. Ineligible cancellation (Task 1 scenario: >24h, basic_economy, no insurance) -> DENIED
+	// 1. Ineligible cancellation (Task 1 / Task 39 scenario: >24h, basic_economy, no insurance) -> prompts live flight status check
 	out, ok := ExecuteLocalTool(l, "policy_check_action", `{"action":"cancel_reservation","target_id":"Q69X3R","reason":"change_of_plan"}`)
-	if !ok || !strings.Contains(out, `"allowed":false`) || !strings.Contains(out, "CANCELLATION DENIED") {
-		t.Fatalf("expected cancellation denial, got: %s", out)
+	if !ok || !strings.Contains(out, `"allowed":false`) || !strings.Contains(out, "live flight status") {
+		t.Fatalf("expected cancellation check with live flight status reminder, got: %s", out)
 	}
 
 	// 2. Insufficient gift card balance detection (Task 33 scenario)
@@ -126,5 +126,32 @@ func TestRetailAuthAndStatusPreflightGate(t *testing.T) {
 	fv, _ := ExecuteLocalTool(l, "calc_service_math", `{"kind":"find_variant","product_id":"p1","options":{"color":"red","size":"L"}}`)
 	if !strings.Contains(fv, `"item_id":"i2"`) || !strings.Contains(fv, `"match_count":1`) {
 		t.Fatalf("expected exact available variant i2, got: %s", fv)
+	}
+}
+
+func TestRankOptionsGeneralSorter(t *testing.T) {
+	l := NewLedger("")
+	// 1. Airline cheapest itinerary ranking
+	airOut, ok := ExecuteLocalTool(l, "rank_options", `{
+		"items": [
+			{"id":"HAT227+HAT139","total_price":310,"available":true},
+			{"id":"HAT110+HAT172","total_price":245,"available":true},
+			{"id":"HAT999","total_price":190,"available":false}
+		],
+		"filters": {"available": true},
+		"sort_by": "total_price",
+		"order": "asc",
+		"top_k": 2
+	}`)
+	if !ok {
+		t.Fatalf("rank_options not executed")
+	}
+	var parsed map[string]any
+	if err := json.Unmarshal([]byte(airOut), &parsed); err != nil {
+		t.Fatal(err)
+	}
+	best := parsed["best"].(map[string]any)
+	if best["id"] != "HAT110+HAT172" || int(parsed["matched_count"].(float64)) != 2 {
+		t.Fatalf("expected HAT110+HAT172 as best available option, got: %s", airOut)
 	}
 }
