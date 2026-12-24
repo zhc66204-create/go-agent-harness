@@ -9,9 +9,11 @@ Architecture:
 
 from __future__ import annotations
 
+import itertools
 import json
 import os
 import subprocess
+import threading
 from pathlib import Path
 from typing import Any, List, Optional
 
@@ -29,12 +31,18 @@ from tau2.data_model.message import (
 from tau2.environment.tool import Tool
 
 
+_SIM_COUNTER = itertools.count(1)
+_COUNTER_LOCK = threading.Lock()
+
+
 class GoHarnessTauState(BaseModel):
     """Holds the live go-harness --serve-stdio subprocess for one simulation."""
 
     model_config = ConfigDict(arbitrary_types_allowed=True)
 
     proc: Any = None
+    sim_id: int = 0
+    trace_path: Optional[str] = None
     total_cost_usd: float = 0.0
     total_prompt_tokens: int = 0
     total_completion_tokens: int = 0
@@ -55,6 +63,9 @@ class GoHarnessTauAgent(HalfDuplexAgent[GoHarnessTauState]):
         model_mode: str = "auto",
         enable_guardrails: bool = True,
         enable_compaction: bool = True,
+        enable_skills: bool = False,
+        skills_dir: Optional[str] = None,
+        trace_dir: Optional[str] = None,
         additional_stop_tool_names: frozenset[str] = frozenset(),
     ):
         super().__init__(tools=tools, domain_policy=domain_policy)
@@ -65,6 +76,9 @@ class GoHarnessTauAgent(HalfDuplexAgent[GoHarnessTauState]):
         self.model_mode = model_mode
         self.enable_guardrails = enable_guardrails
         self.enable_compaction = enable_compaction
+        self.enable_skills = enable_skills
+        self.skills_dir = skills_dir or os.environ.get("HARNESS_SKILLS_DIR") or None
+        self.trace_dir = trace_dir or os.environ.get("HARNESS_TRACE_DIR") or None
         self.additional_stop_tool_names = additional_stop_tool_names
 
     def is_stop(self, message: AssistantMessage) -> bool:
@@ -73,7 +87,7 @@ class GoHarnessTauAgent(HalfDuplexAgent[GoHarnessTauState]):
             for call in (message.tool_calls or [])
         )
 
-    def _spawn_process(self) -> subprocess.Popen[str]:
+    def _spawn_process(self, trace_path: Optional[str] = None) -> subprocess.Popen[str]:
         cmd = [
             self.binary_path,
             "--serve-stdio",
@@ -82,10 +96,16 @@ class GoHarnessTauAgent(HalfDuplexAgent[GoHarnessTauState]):
             "--model-mode", self.model_mode,
             "--timeout", "10m",
         ]
+        if trace_path:
+            cmd.extend(["--trace-out", trace_path])
         if self.enable_guardrails:
             cmd.append("--enable-guardrails")
         if self.enable_compaction:
             cmd.append("--enable-compaction")
+        if self.enable_skills:
+            cmd.append("--enable-skills")
+        if self.skills_dir:
+            cmd.extend(["--skills-dir", self.skills_dir])
 
         env = os.environ.copy()
         if not env.get("OPENAI_API_KEY") and env.get("DEEPSEEK_API_KEY"):
@@ -118,7 +138,13 @@ class GoHarnessTauAgent(HalfDuplexAgent[GoHarnessTauState]):
     def get_init_state(
         self, message_history: Optional[list[Message]] = None
     ) -> GoHarnessTauState:
-        proc = self._spawn_process()
+        with _COUNTER_LOCK:
+            sim_id = next(_SIM_COUNTER)
+        trace_path: Optional[str] = None
+        if self.trace_dir:
+            Path(self.trace_dir).mkdir(parents=True, exist_ok=True)
+            trace_path = str(Path(self.trace_dir) / f"sim_{sim_id:03d}.trace.jsonl")
+        proc = self._spawn_process(trace_path=trace_path)
         tool_defs = [t.openai_schema for t in self.tools]
         self._rpc(
             proc,
@@ -128,7 +154,7 @@ class GoHarnessTauAgent(HalfDuplexAgent[GoHarnessTauState]):
                 "tools": tool_defs,
             },
         )
-        return GoHarnessTauState(proc=proc)
+        return GoHarnessTauState(proc=proc, sim_id=sim_id, trace_path=trace_path)
 
     def generate_next_message(
         self, message: ValidAgentInputMessage, state: GoHarnessTauState
@@ -209,7 +235,13 @@ class GoHarnessTauAgent(HalfDuplexAgent[GoHarnessTauState]):
         if state is None or state.proc is None:
             return
         try:
-            self._rpc(state.proc, {"type": "close"})
+            closed = self._rpc(state.proc, {"type": "close"})
+            if state.trace_path and isinstance(closed.get("summary"), dict):
+                sum_path = state.trace_path.replace(".trace.jsonl", ".summary.json")
+                Path(sum_path).write_text(
+                    json.dumps(closed["summary"], indent=2, ensure_ascii=False),
+                    encoding="utf-8",
+                )
         except Exception:
             pass
         try:
@@ -240,5 +272,6 @@ def create_go_harness_tau_agent(
         model_mode=os.environ.get("HARNESS_MODEL_MODE", "fixed"),
         enable_guardrails=os.environ.get("HARNESS_ENABLE_GUARDRAILS", "1") == "1",
         enable_compaction=os.environ.get("HARNESS_ENABLE_COMPACTION", "1") == "1",
+        enable_skills=os.environ.get("HARNESS_ENABLE_SKILLS", "0") == "1",
         additional_stop_tool_names=kwargs.get("additional_stop_tool_names", frozenset()),
     )

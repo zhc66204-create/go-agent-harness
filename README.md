@@ -19,8 +19,9 @@ A zero-dependency, production-oriented **Go Agent Runtime / Harness** built from
 - **Dynamic Model Router & Live Hot-Swapping (`internal/router`)**: Supports `--model-mode=auto|fixed|always-reason` — classifies task complexity at step 0 (`deepseek-chat` vs `deepseek-reasoner`), auto-escalates mid-trajectory on stagnation/loop-breaker hits with cross-model `reasoning_content` sanitization, and polls `--model-override-file` every step for live zero-restart hot-swapping with exact per-model USD cost accounting.
 - **Concurrent Sub-Agent Fan-Out (`run_subagents`)**: Pure-Go `goroutine` + bounded semaphore execution of 1–6 isolated child Runners per turn (`readonly` exploration/review vs `worker` disjoint-file editing), heterogeneous per-subtask model selection (`fast` vs `reason`), hard recursion-depth guard, and thread-safe token/cost rollup into parent `RunSummary`.
 - **Strict System/User Prompt Isolation**: Static trusted `system` prefix (preserving **90.6%–95.5% KV Cache hit rate**), untrusted repo `AGENTS.md`/`CLAUDE.md` isolated in `<project-instructions>`, dynamic harness nudges wrapped in `<system-reminder>`, and dedicated `subagent_readonly.md` / `subagent_worker.md` prompts.
-- **External-Tool Conversational Mode (`--serve-stdio`)**: Runs the same Go runtime over NDJSON stdin/stdout so external multi-turn business environments (e.g. **Sierra `tau2-bench`** Retail & Airline) can delegate LLM calls, dynamic routing/hot-swap, loop-breaking, prompt isolation, and cost tracking to `go-harness` while executing domain APIs against their own database.
-- **29/29 Race-Detector Unit Tests Passing** (`go test -v -race ./...`).
+- **External-Tool Conversational Mode (`--serve-stdio`) + Progressive-Disclosure Domain Skills (`internal/skills`) & Deterministic Service Tools (`internal/service`)**: Runs the same Go runtime over NDJSON stdin/stdout for multi-turn enterprise SOP environments (e.g. **Sierra `tau2-bench`** Retail & Airline), supporting `go:embed` + external `--skills-dir` hot-override skills, dynamic local tool binding (`policy_check_action`, `calc_service_math`, `service_checklist`), Session Entity Ledger, and Pre-Write Policy Gate.
+- **3-Axis Impossible Triangle Evaluator & Reference-Free Process Auditor (`tau2_adapter/evaluator.py`)**: Evaluates and gates every Harness change across **Accuracy/Safety (P0 redlines) × Steps × Cost**, supporting both 100% reference-free production trajectory auditing (`audit`) and offline Pareto dominance gating (`compare`: `DOMINATES` | `TRADEOFF` | `REJECT`).
+- **32/32 Race-Detector Unit Tests Passing** (`go test -v -race ./...`).
 
 ---
 
@@ -83,13 +84,23 @@ go-agent-harness/
 │   ├── router/
 │   │   ├── router.go                    # Dynamic model selector, task complexity classifier, live hot-swap & escalation
 │   │   └── router_test.go               # 2 race unit tests
+│   ├── skills/
+│   │   ├── registry.go                  # Progressive-disclosure YAML-frontmatter Skill Registry + external --skills-dir hot-override
+│   │   ├── builtin/                     # airline_sop.md, retail_sop.md
+│   │   └── registry_test.go             # Skill loading, matching & override unit test
+│   ├── service/
+│   │   ├── ledger.go                    # Session Entity Ledger (auto-parsed from read/write tool JSON)
+│   │   ├── tools.go                     # 3 deterministic Go local tools (policy_check_action, calc_service_math, service_checklist)
+│   │   ├── preflight.go                 # Pre-Write Policy Gate (auth/status/basic-economy/anti-premature-transfer)
+│   │   └── service_test.go              # Deterministic rule & variant-lookup unit tests
 │   └── termination/
 │       ├── stopper.go                   # Pluggable Stopper interface: fixed | budget | adaptive (stagnation early-stop)
 │       └── stopper_test.go              # 3 race unit tests
 ├── harbor_adapter/go_harness_agent.py   # Harbor BaseAgent adapter (auto-detects container amd64/arm64 arch)
 ├── tau2_adapter/
-│   ├── go_harness_tau_agent.py          # Sierra tau2-bench HalfDuplexAgent adapter over --serve-stdio
-│   └── run_tau2_eval.py                 # Head-to-head retail/airline runner (go_harness vs official llm_agent)
+│   ├── go_harness_tau_agent.py          # Sierra tau2-bench HalfDuplexAgent adapter over --serve-stdio + per-sim trace recording
+│   ├── run_tau2_eval.py                 # Train/Test split runner with DeepSeek judge routing & auto scorecard generation
+│   └── evaluator.py                     # 3-Axis Impossible Triangle Evaluator + Reference-Free Process Auditor + Pareto Gate
 ├── scripts/
 │   ├── eval_ablation.py                 # Local runner + Harbor job aggregator + automatic Failure Taxonomy
 │   ├── run_harbor_ablation.sh           # 4-group Terminal-Bench 2.0 ablation runner
@@ -149,17 +160,17 @@ Tasks: `django__django-15098`, `django__django-15695`, `sphinx-doc__sphinx-8593`
   - `sympy__sympy-18211`: **PASS** (42 steps, **live mid-run hot-swap** at step 12: `deepseek-chat` → `deepseek-reasoner` on `stagnation_nudge`, 90.6% cache)
 - **Apple Silicon Systems Trick**: Running `CGO_ENABLED=0 GOARCH=arm64` static binary inside `linux/amd64` SWE-bench containers bypasses `qemu-x86_64` Go 1.26 GC emulation bugs and runs natively on the Colima `arm64` Linux kernel at full hardware speed (0 crashes).
 
-### 5. Non-Coding Enterprise SOP Validation on Sierra `tau2-bench` (Retail + Airline, `deepseek-chat`)
+### 5. Non-Coding Enterprise SOP Validation & 3-Axis Ablation on Sierra `tau2-bench` (`deepseek-chat`)
 
-Using `--serve-stdio` + `tau2_adapter/go_harness_tau_agent.py`, the exact same compiled Go binary runs head-to-head against Sierra's official `llm_agent` on multi-turn customer-service SOP domains with deterministic database-state verification:
+Using `--serve-stdio` + `tau2_adapter/`, the exact same compiled Go binary runs on Sierra's multi-turn customer-service SOP domains (Airline & Retail) with deterministic database-state verification and **94%–95.3% KV Cache hit rate**:
 
-| Domain | Agent | Valid Tasks Pass^1 | Final DB Match | Key Action Accuracy |
-| :--- | :--- | :---: | :---: | :---: |
-| **Retail (5 tasks)** | **`go-agent-harness` (`--serve-stdio`)** | **4/5 (80.0%)** | **5/5 (100.0%)** | Write Actions **6/6 (100%)** |
-| **Retail (5 tasks)** | Sierra Official `llm_agent` | 4/5 (80.0%) | 5/5 (100.0%) | — |
-| **Airline (4 valid tasks)** | **`go-agent-harness` (`--serve-stdio`)** | **3/4 (75.0%)** | **3/4 (75.0%)** | Read Actions **11/11 (100%)** |
-| **Airline (4 valid tasks)** | Sierra Official `llm_agent` | 3/4 (75.0%) | 3/4 (75.0%) | — |
-| **Combined (9 valid tasks)** | **`go-agent-harness` vs Official `llm_agent`** | **7/9 (77.8%) Tied** | **8/9 (88.9%)** | ~16.5s avg/task |
+| Benchmark Split | Config | Valid Pass@1 | Read / Write Acc | Total Cost | KV Cache | Key Finding |
+| :--- | :--- | :---: | :---: | :---: | :---: | :--- |
+| **Airline Full (50 tasks)** | Bare `--serve-stdio` | **37/44 (84.1%)** | 97.7% / 70.6% | \$0.5805 | 94.0% | Read nearly perfect; failures concentrated in policy writes |
+| **Airline `test` (20) + Retail `test` (20)** | **Bare (`--enable-skills=false`)** | **29/34 (85.3%)** | 91.0% / 79.1% | **\$0.4623** | 94.0% | Strong zero-leakage baseline |
+| **Airline `test` (20) + Retail `test` (20)** | CS Skills v1 (naive forced tools) | 27/34 (79.4%) | 90.2% / 69.8% | \$0.8136 | 94.6% | **Caught Over-Harnessing (`DOMINATED`)**: 187 local tool calls + `basic_economy` upgrade bug |
+| **Airline `train` (30): v1 → v2** | Orthogonal Tools + `new_cabin` + Ledger Sync | 22/25 (88.0%) | Write **62.5% → 81.2% (+18.7%)** | **\$0.54 → \$0.45 (-16%)** | **95.3%** | Local tool noise **126 → 44 (-65%)**; Pareto Gate caught 1 P0 regression (`Task 41`) for next fix |
+| **Retail `train` (20): v2** | Orthogonal Tools + `find_variant` | **12/13 (92.3%)** | **100.0% / 94.7%** | \$0.4095 | **95.0%** | Fixed multi-item variant confusion (`Task 20` 0→1) |
 
 ---
 

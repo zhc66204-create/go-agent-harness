@@ -31,6 +31,8 @@ type Config struct {
 	CompactionMode         string // "hybrid" (default) | "masking" | "rule" | "llm"
 	EnableGuardrails       bool
 	EnableVerifyGate       bool
+	EnableSkills           bool   // enable progressive-disclosure domain skills & bound deterministic local tools
+	SkillsDir              string // optional external skills directory for hot-override
 	EnableSubagents        bool   // enable concurrent run_subagents fan-out tool (depth 0 only)
 	MaxSubagentConcurrency int    // max concurrent sub-agents per batch (default 4)
 	SubagentDepth          int    // internal recursion depth counter (0 = root agent)
@@ -82,6 +84,9 @@ type RunSummary struct {
 	FoldCount         int                  `json:"fold_count"`
 	TimeoutCount      int                  `json:"timeout_count"`
 	SubagentCalls     int                  `json:"subagent_calls,omitempty"`
+	SkillsLoaded      []string             `json:"skills_loaded,omitempty"`
+	LocalToolCalls    int                  `json:"local_tool_calls,omitempty"`
+	PreflightBlocks   int                  `json:"preflight_blocks,omitempty"`
 	DurationMs        int64                `json:"duration_ms"`
 	FinalSummary      string               `json:"final_summary"`
 }

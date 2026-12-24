@@ -1,6 +1,6 @@
-# Agent Harness 实战迭代历程与工程心得（v0 → v8）
+# Agent Harness 实战迭代历程与工程心得（v0 → v9）
 
-这份笔记记录了 `go-agent-harness` 从 200 行极简骨架，在 **Terminal-Bench 2.0**、**SWE-bench Verified** 与 **Sierra `tau2-bench`（非代码企业业务客服）** 三大公开基准上，通过不断翻 `trace.jsonl` 归因、修复、做控制变量消融，最终做到 **Terminal-Bench 18 题 61.1%、SWE-bench 10 题 80.0%、`tau2-bench` 9 有效题 77.8%（DB 校验 88.9%）** 的完整踩坑与思考。
+这份笔记记录了 `go-agent-harness` 从 200 行极简骨架，在 **Terminal-Bench 2.0**、**SWE-bench Verified** 与 **Sierra `tau2-bench`（非代码企业业务客服）** 三大公开基准上，通过不断翻 `trace.jsonl` 归因、修复、做严格 `train/test` 隔离消融与三轴帕累托门禁，最终做到 **Terminal-Bench 18 题 61.1%、SWE-bench 10 题 80.0%、`tau2-bench` Airline 全量 50 题 84.1% / Retail `train` 92.3% / `test` 留出集 85.3%** 的完整踩坑与思考。
 
 ---
 
@@ -85,9 +85,22 @@
   - **航空 Airline（4 有效题）**：**3/4 (75.0%)**，读操作 **11/11 (100%)**；
   - **双域合计 7/9（77.8% Pass^1，DB Match 88.9%）**，正面追平 Sierra 官方参考 Agent，全仓 `-race` 单测增至 **29/29 PASS**。
 
+### v8 → v9：专属客服 Skill 挂载 + 确定性工具 + 三轴「准确率×步数×花费」评测与无答案过程审计
+- **全量摸底暴露读写分化**：跑完 Airline 全量 50 题（`deepseek-chat` 裸 `--serve-stdio`）拿到 **37/44 (84.1%)**、KV Cache **94.0%**，但呈现出极端的 **读 97.7% vs 写 70.6%** 分化，且 Policy 原文明确警告“后端 API 不校验规则”。
+- **渐进式 Skill 挂载 + 确定性本地工具（`internal/skills/` + `internal/service/`）**：
+  - 采用 3 级渐进式披露（Level 1 静态目录保 KV Cache → Level 2 按域预挂载/按需加载 → Level 3 动态绑定领域工具），挂载 3 个纯 Go 本地确定性工具（`policy_check_action` / `calc_service_math` / `service_checklist`）+ Session Entity Ledger + Pre-Write Policy Gate；
+- **最宝贵的一次“反直觉”消融与 `train` 集 Trace 排错**：
+  - 在未碰过的 `test` 留出集（Airline 20 + Retail 20）上，`cs_skills v1` 反而从裸 Harness 的 **85.3% 掉到 79.4%**，费用涨了 **+76%**；
+  - 坚决不盯着 `test` 调参，退回 `train` 集（Airline 30 + Retail 20）跑出全量 Trace 逐行抓虫，立刻揪出 3 个实打实的工具设计 Bug：**① `policy_check_action` 漏了 `new_cabin` 参数导致 16 次误杀 `basic_economy` 升舱且 `Ledger` 未同步更新；② 改签未过滤 `certificate` 支付方式；③ SOP 写了“每写必调”且 `price_diff` 与环境 `calculate` 重叠**；
+  - 修复并补上 `find_variant` 确定性变体查找后，**`train` 集 Airline 写准确率从 62.5% 飙升至 81.2%（+18.7%）、本地工具调用从 126 砍到 44（-65%）、费用降 16%**，Retail `train` 达 **92.3%（读 100% / 写 94.7%）**。
+- **建立物理隔离的三轴评测与无答案过程抓错体系（`tau2_adapter/evaluator.py`）**：
+  - 彻底与执行侧 Agent/Sub-Agent 物理隔离（0 自评串通），围绕 **「准确率 × 步数 × 花费」不可能三角** 统一产出结论；
+  - 实现 **100% 无标准答案过程审计（`audit` 模式）**——不看 Ground Truth，直接从单条 Trace 抓盲写、未鉴权写、参数幻觉（跨轮 ID 比对）、违规退票、未确认先写、本地工具膨胀与低缓存异常；
+  - 实现 **三轴帕累托门禁（`DOMINATES` / `TRADEOFF` / `REJECT`）**，刚上线就精准拦住了 `train v2` 里 1 处隐蔽的 P0 违规写退化（Task 41），全仓 `-race` 单测达 **32/32 PASS**。
+
 ---
 
-## 二、7 条最实在的 Agent Harness 工程心得
+## 二、10 条最实在的 Agent Harness 工程心得
 
 1. **没有真实容器靶场，你永远不知道自己的 Harness 有多脆弱**
    本地 2 道自测题 100% 通过掩盖了所有问题；只有真正在 Docker 里跑公开真题、逐行翻失败 Trace，才会抓出 `cmd.Dir` inode 失效、`finish_reason=="length"` 污染、熔断锁死、`cat` 落盘套娃这些真正影响生产稳定性的坑。
@@ -103,3 +116,9 @@
    在 80%+ KV Cache 命中率下，30 万 Token 只需要 2~3 毛钱；把 `max_steps` 卡死在 20 或 40，反而容易把像 `sphinx-doc__sphinx-8593`（76 步解出）这样的长程真难题冤杀。
 7. **压缩水位必须匹配模型窗口，停止策略必须由“真实进展”驱动**
    在 128K 窗口模型上把掩码水位压在 6K，不仅省不了钱，还会频繁打碎 KV Cache 前缀并诱发大仓“金鱼失忆”；把水位提到 32K/64K 后，缓存命中率反而冲到 95%+。配合 `AdaptiveStopper` 的“有文件改动清零、无进展早停”，才能真正做到**长程难题放行、空转死循环止损**。
+8. **加确定性工具掉分，往往不是“不该加工具”，而是工具契约和边界写错了**
+   `cs_skills v1` 在 `test` 上掉分、费用暴涨 76%，第一反应容易误判为“不该加工具”；退回 `train` 集翻 Trace 才发现是 `basic_economy` 升舱参数漏设计、`Ledger` 未同步写后状态、以及与环境 `calculate` 职责重叠。把边界理正交后，写准确率直接暴涨 **+18.7%** 且工具噪音直降 **65%**。
+9. **严格 `train / test` 隔离 + 物理隔离的独立评测，才能防“自嗨”和“互相欺骗”**
+   绝不能让执行侧 Agent 或 Sub-Agent 参与自评，也绝不能盯着 `test` 集改规则；必须只在 `train` 集翻 Trace 排错，用完全隔离的离线评测器在不可变 `test` 集上做最终验收。
+10. **评测与抓错必须围绕「准确率 × 步数 × 花费」不可能三角统一裁决，且现实生产必须具备“无答案过程抓错”能力**
+    现实业务很难为每道题造出全库 1:1 仿真标准答案；因此线下靠“结果 1:1 + 6 桶归因 + 三轴帕累托门禁（P0 一票否决）”，线上靠“无答案过程自洽审计（跨轮 ID 幻觉、未鉴权/未确认写、规则违背、工具膨胀、低缓存告警）”，两者合一才是可落地的企业级评测闭环。

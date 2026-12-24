@@ -35,6 +35,8 @@ func main() {
 		compactionMode   = flag.String("compaction-mode", envOr("HARNESS_COMPACTION_MODE", "hybrid"), "Compaction strategy: hybrid | masking | rule | llm")
 		enableGuardrails = flag.Bool("enable-guardrails", false, "Exp 2: enable 7-tool ACI & loop/timeout circuit breaker")
 		enableVerifyGate = flag.Bool("enable-verify-gate", false, "Exp 3: enable workspace mutation tracking & verify-before-finish gate")
+		enableSkills     = flag.Bool("enable-skills", os.Getenv("HARNESS_ENABLE_SKILLS") == "1", "Enable progressive-disclosure domain skills and bound deterministic local tools")
+		skillsDir        = flag.String("skills-dir", envOr("HARNESS_SKILLS_DIR", ""), "Optional external directory for hot-overriding domain skills")
 		enableSubagents  = flag.Bool("enable-subagents", os.Getenv("HARNESS_ENABLE_SUBAGENTS") == "1", "Enable concurrent sub-agent fan-out tool (run_subagents)")
 		subagentConc     = flag.Int("subagent-concurrency", 4, "Max concurrent sub-agents per batch")
 		serveStdio       = flag.Bool("serve-stdio", false, "Run in External-Tool Conversational Mode over NDJSON stdin/stdout (e.g. tau2-bench)")
@@ -80,6 +82,8 @@ func main() {
 		CompactionMode:   *compactionMode,
 		EnableGuardrails:       *enableGuardrails,
 		EnableVerifyGate:       *enableVerifyGate,
+		EnableSkills:           *enableSkills,
+		SkillsDir:              *skillsDir,
 		EnableSubagents:        *enableSubagents,
 		MaxSubagentConcurrency: *subagentConc,
 		TracePath:              *traceOut,
