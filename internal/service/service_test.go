@@ -46,7 +46,22 @@ func TestAirlinePolicyCheckAndBaggageMath(t *testing.T) {
 		t.Fatalf("unexpected baggage calc: %+v", parsed)
 	}
 
-	// 4. Pre-write gate blocks basic_economy flight change & first transfer_to_human_agents
+	// 4. Pre-write gate blocks illegal cancel_reservation, basic_economy flight change, certificate on mod & first transfer
+	lFresh := NewLedger("airline")
+	lFresh.IngestToolOutput("get_reservation_details", `{"reservation_id":"Q69X3R","user_id":"u1","cabin":"basic_economy","created_at":"2024-05-10T10:00:00","insurance":"no"}`)
+	vc := CheckExternalToolCalls(lFresh, []llm.ToolCall{{
+		ID: "0", Type: "function", Function: llm.FunctionCall{Name: "cancel_reservation", Arguments: `{"reservation_id":"Q69X3R"}`},
+	}})
+	if !vc.Blocked || vc.Reason != "airline_ineligible_cancel_blocked" {
+		t.Fatalf("expected ineligible cancel_reservation blocked by preflight, got %+v", vc)
+	}
+	vCert := CheckExternalToolCalls(lFresh, []llm.ToolCall{{
+		ID: "0b", Type: "function", Function: llm.FunctionCall{Name: "update_reservation_flights", Arguments: `{"reservation_id":"Q69X3R","cabin":"economy","payment_id":"certificate_123"}`},
+	}})
+	if !vCert.Blocked || vCert.Reason != "certificate_on_modification_blocked" {
+		t.Fatalf("expected certificate on modification blocked by preflight, got %+v", vCert)
+	}
+
 	v1 := CheckExternalToolCalls(l, []llm.ToolCall{{
 		ID: "1", Type: "function", Function: llm.FunctionCall{Name: "update_reservation_flights", Arguments: `{"reservation_id":"Q69X3R","cabin":"basic_economy"}`},
 	}})

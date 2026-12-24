@@ -167,9 +167,11 @@ Using `--serve-stdio` + `tau2_adapter/`, the exact same compiled Go binary runs 
 | Benchmark Split | Config | Valid Pass@1 | Read / Write Acc | Total Cost | KV Cache | Key Finding |
 | :--- | :--- | :---: | :---: | :---: | :---: | :--- |
 | **Airline Full (50 tasks)** | Bare `--serve-stdio` | **37/44 (84.1%)** | 97.7% / 70.6% | \$0.5805 | 94.0% | Read nearly perfect; failures concentrated in policy writes |
-| **Airline `test` (20) + Retail `test` (20)** | **Bare (`--enable-skills=false`)** | **29/34 (85.3%)** | 91.0% / 79.1% | **\$0.4623** | 94.0% | Strong zero-leakage baseline |
-| **Airline `test` (20) + Retail `test` (20)** | CS Skills v1 (naive forced tools) | 27/34 (79.4%) | 90.2% / 69.8% | \$0.8136 | 94.6% | **Caught Over-Harnessing (`DOMINATED`)**: 187 local tool calls + `basic_economy` upgrade bug |
-| **Airline `train` (30): v1 → v2** | Orthogonal Tools + `new_cabin` + Ledger Sync | 22/25 (88.0%) | Write **62.5% → 81.2% (+18.7%)** | **\$0.54 → \$0.45 (-16%)** | **95.3%** | Local tool noise **126 → 44 (-65%)**; Pareto Gate caught 1 P0 regression (`Task 41`) for next fix |
+| **Airline `test` (20)** | **Bare (`--enable-skills=false`)** | **16/19 (84.2%)** | 97.1% / 63.2% | **\$0.1941** | 94.1% | Strong zero-leakage baseline |
+| **Airline `test` (20)** | CS Skills v1 (naive forced tools) | 15/19 (78.9%) | 94.1% / 47.4% | \$0.4451 | 94.4% | **Caught Over-Harnessing (`DOMINATED`)**: 133 local calls + `basic_economy` upgrade bug |
+| **Airline `test` (20)** | **CS Skills v3** (`train`-fixed + P0 Gate) | **16/19 (84.2%)** | 94.1% / **73.7% (+10.5% vs Bare)** | \$0.3028 (-32% vs v1) | **95.3%** | Local calls **133 → 38 (-71%)**, **P0 = 0**, fixed `Task 22` & `Task 44` |
+| **Retail `test` (20)** | Bare vs CS v3 | **13/15 (86.7%)** vs 12/15 (80.0%) | Write 91.7% vs 87.5% | \$0.2682 vs \$0.3734 | 93.9% vs **95.1%** | 3-Axis Auditor caught `LOCAL_TOOL_BLOAT` (5.3/task) on `find_variant` |
+| **Airline `train` (30): v1 → v3** | Orthogonal Tools + P0 Pre-Write Gate | 22/25 (88.0%) | Write **62.5% → 75.0% (+12.5%)** | **\$0.54 → \$0.47 (-14%)** | **95.4%** | Local calls **126 → 49 (-61%)**, **P0 = 0**, **Premature Transfers = 0** |
 | **Retail `train` (20): v2** | Orthogonal Tools + `find_variant` | **12/13 (92.3%)** | **100.0% / 94.7%** | \$0.4095 | **95.0%** | Fixed multi-item variant confusion (`Task 20` 0→1) |
 
 ---

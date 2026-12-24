@@ -20,8 +20,8 @@ sys.path.insert(0, str(REPO_ROOT))
 def _patch_tau2_judges(judge_llm: str) -> None:
     """Route ALL tau2 internal judges (NL assertions, auth classifier, semantic communicate
     judges from production_judges.json) through DeepSeek so there are 0 OpenAI 401 Infra Errors."""
+    import litellm
     import tau2.config as tau2_config
-    import tau2.utils.llm_utils as llm_utils
 
     tau2_config.DEFAULT_LLM_NL_ASSERTIONS = judge_llm
     tau2_config.DEFAULT_LLM_NL_ASSERTIONS_ARGS = {"temperature": 0.0}
@@ -32,17 +32,21 @@ def _patch_tau2_judges(judge_llm: str) -> None:
     if hasattr(tau2_config, "DEFAULT_SEMANTIC_COMMUNICATE_MODEL_ARGS"):
         tau2_config.DEFAULT_SEMANTIC_COMMUNICATE_MODEL_ARGS = {"temperature": 0.0}
 
-    # Wrap tau2.utils.llm_utils.generate so ANY hardcoded gpt-* / openai/* judge call
-    # (including production_judges.json) transparently routes to DeepSeek without reasoning_effort.
-    orig_generate = llm_utils.generate
+    # Wrap litellm.completion directly (used by EVERY tau2 evaluator/judge regardless of import order)
+    # so any hardcoded gpt-* / openai/gpt-* judge call transparently routes to DeepSeek.
+    orig_completion = litellm.completion
 
-    def _patched_generate(model: str, *args, **kwargs):
+    def _patched_completion(*args, **kwargs):
+        model = kwargs.get("model") or (args[0] if args else "")
         if isinstance(model, str) and (model.startswith("gpt-") or model.startswith("openai/gpt-")):
-            model = judge_llm
+            if "model" in kwargs:
+                kwargs["model"] = judge_llm
+            else:
+                args = (judge_llm,) + args[1:]
             kwargs.pop("reasoning_effort", None)
-        return orig_generate(model, *args, **kwargs)
+        return orig_completion(*args, **kwargs)
 
-    llm_utils.generate = _patched_generate
+    litellm.completion = _patched_completion
 
 
 def _write_failure_report(results: object, out_dir: Path, domain: str, agent: str) -> None:

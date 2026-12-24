@@ -38,19 +38,44 @@ func CheckExternalToolCalls(ledger *Ledger, calls []llm.ToolCall) PreflightVerdi
 				}
 			}
 
-		case "update_reservation_flights":
+		case "cancel_reservation":
 			rid, _ := args["reservation_id"].(string)
 			if res, ok := ledger.Reservations[rid]; ok {
-				if res.Cabin == "basic_economy" || res.Cabin == "basic economy" {
-					// Check if the user is actually trying to change cabin vs flights.
-					newCabin, _ := args["cabin"].(string)
-					if newCabin == "" || strings.EqualFold(newCabin, "basic_economy") || strings.EqualFold(newCabin, "basic economy") {
-						return PreflightVerdict{
-							Blocked: true,
-							Reason:  "basic_economy_flight_change_blocked",
-							Message: fmt.Sprintf("[HARNESS PRE-WRITE GATE] BLOCKED: Reservation %s has cabin='basic_economy'. Per Airline Policy, basic economy flights CANNOT be modified (only cabin upgrades or adding baggage are allowed). Deny the flight change or offer a cabin upgrade instead.", rid),
+				within24, parsed := Within24HoursOfAirlineNow(res.CreatedAt)
+				isBusiness := res.Cabin == "business"
+				hasInsurance := res.Insurance == "yes"
+				// Block obvious P0 illegal cancellations (>24h, non-business, no insurance) unless the agent
+				// already ran policy_check_action confirming an airline-cancelled exception.
+				if parsed && !within24 && !isBusiness && !hasInsurance && !ledger.PolicyChecked["cancel_reservation:"+rid] {
+					return PreflightVerdict{
+						Blocked: true,
+						Reason:  "airline_ineligible_cancel_blocked",
+						Message: fmt.Sprintf("[HARNESS PRE-WRITE GATE] BLOCKED: Reservation %s was created at %s (>24h before 2024-05-15 15:00 EST), cabin=%q (not business), insurance=%q. Per Airline Policy, cancellation is ONLY allowed if the flight was cancelled by the airline. Call `policy_check_action` with airline_cancelled=true ONLY if you verified airline cancellation, otherwise DENY the cancellation politely.", rid, res.CreatedAt, res.Cabin, res.Insurance),
+					}
+				}
+			}
+
+		case "update_reservation_flights", "update_reservation_baggages":
+			rid, _ := args["reservation_id"].(string)
+			if name == "update_reservation_flights" {
+				if res, ok := ledger.Reservations[rid]; ok {
+					if res.Cabin == "basic_economy" || res.Cabin == "basic economy" {
+						newCabin, _ := args["cabin"].(string)
+						if newCabin == "" || strings.EqualFold(newCabin, "basic_economy") || strings.EqualFold(newCabin, "basic economy") {
+							return PreflightVerdict{
+								Blocked: true,
+								Reason:  "basic_economy_flight_change_blocked",
+								Message: fmt.Sprintf("[HARNESS PRE-WRITE GATE] BLOCKED: Reservation %s has cabin='basic_economy'. Per Airline Policy, basic economy flights CANNOT be modified (only cabin upgrades or adding baggage are allowed). Deny the flight change or offer a cabin upgrade instead.", rid),
+							}
 						}
 					}
+				}
+			}
+			if pid, _ := args["payment_id"].(string); strings.HasPrefix(pid, "certificate_") {
+				return PreflightVerdict{
+					Blocked: true,
+					Reason:  "certificate_on_modification_blocked",
+					Message: fmt.Sprintf("[HARNESS PRE-WRITE GATE] BLOCKED: %s is a travel certificate and CANNOT be used for %s. Per Airline Policy, modifications must use a single gift_card (with sufficient balance) or credit_card.", pid, name),
 				}
 			}
 
