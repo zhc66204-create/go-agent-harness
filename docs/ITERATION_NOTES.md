@@ -87,3 +87,37 @@
 5. **把“信任边界”写进底层协议**：在多轮交互里，User 输入是不可信声明，Tool Output 与系统时间戳才是唯一事实源；不能因为模型天生的顺从偏置（Sycophancy）就靠反问用户代替工具核验。
 6. **评测是 Harness 的方向盘：物理隔离 + 不可能三角 + 严守 `train/test`**：用独立评估器围绕 **准确率 × 步数 × 花费** 做 Pareto 门禁，线上配无标准答案过程审计，只在 `train` 上归因迭代，才能真正证明架构改进具备泛化能力。
 7. **执行面与控制/校验面必须物理隔离（Tool vs Hook 边界）**：AI 的 `tools` 列表只放纯业务执行能力（读/写/算），绝不把安全风控、合规校验、防循环或评分工具暴露给模型——否则既可能被模型跳过绕过、也可能被凑参数钻空子，还会引发工具过载。一切校验与红线必须下沉到对 AI 黑盒不可见的 Harness Middleware/Hook 以及物理进程隔离的独立 Evaluator 中。
+
+---
+
+## 四、生产级进阶三大难题与业界主流方案调研（面试延伸思考）
+
+上述实践已覆盖单会话执行、压缩、路由、Skill Hook 与评测闭环；如果进一步走向大规模生产，还有 3 个公认的硬核难题，以下是目前业界主流架构与选型思路：
+
+### 1. 跨会话长期记忆（Cross-Session Memory）
+* **核心痛点**：把历史对话无脑全量 RAG 会导致旧事实冲突、上下文污染和 KV Cache 失效；记忆系统必须解决**分层存储、事实覆盖更新、遗忘衰减与防污染**。
+* **业界主流方案**：
+  * **三层记忆模型**：Working Memory（当前会话核心上下文）+ Episodic Memory（时间线事件日志）+ Semantic Memory（结构化偏好/事实）。
+  * **三大代表路线**：
+    * **Mem0（向量 + 事实提取中间件）**：在对话链路中自动抽取、去重和更新结构化事实，适合轻量用户/项目画像；
+    * **Zep / Graphiti（时间轴知识图谱 Temporal KG）**：给每条事实打有效时间窗（Validity Period），天然解决“旧规范已被新规范覆盖”的事实冲突（Fact Succession）；
+    * **Letta / MemGPT（OS 分页型自管理内存）**：把上下文窗口当 RAM、外部存储当磁盘，提供内存读写工具由 Agent 自主分页换入换出，适合超长周期自主 Agent；
+    * **Coding Agent 混合实践（Claude Code / Cursor）**：静态仓库规则（`CLAUDE.md` / `AGENTS.md`）+ 外部动态记忆（MCP/Mem0）+ 空闲期后台整理遗忘（“Dreaming”机制，合并冗余、清理过期记忆）。
+
+### 2. 安全沙箱与权限隔离（Sandbox Isolation）
+* **核心痛点**：Agent 会动态生成并执行任意代码，必须按**威胁模型（本机开发 vs 云端多租户）**选择隔离层级，不能只靠应用层黑名单。
+* **业界主流方案（从轻到重）**：
+  * **本机开发态（防误删 & Prompt 注入）—— OS 级进程沙箱（零冷启动）**：
+    * **OpenAI Codex CLI**：Linux 默认 `Landlock + seccomp-bpf`，macOS 用 `Seatbelt`，Windows 用 `AppContainer`；
+    * **Anthropic Claude Code（本地）**：`bubblewrap + seccomp` 限制文件系统与系统调用。
+  * **云端多租户（绝对防内核逃逸）—— 硬件虚拟化 / 用户态内核**：
+    * **MicroVM（Firecracker / Kata）**：**E2B、Modal、Fly.io** 的标配，独立 Guest 内核 + 亚秒级冷启动；
+    * **用户态内核（gVisor）**：拦截所有 syscall 不直触宿主机内核（如 Claude 云端执行环境）。
+  * **四条通用安全红线**：文件系统只允许写工作区、网络出口白名单（防 SSRF 访问云元数据 `169.254.169.254` 和外泄）、**密钥绝不注入沙箱环境变量**、严格 `cgroups` / 超时防 fork 炸弹。
+
+### 3. 长时间运行与持久化执行（Long-Running Durable Execution）
+* **核心痛点**：普通内存 `while` 循环和只存聊天记录解决不了“任务跑 2 小时中途容器被驱逐 / API 429 限流 / 等待人工审批 3 天”后的无损恢复，更防不住恢复时**重复触发外部副作用**（重复扣款、重复发消息）。
+* **业界主流方案（“大脑”与“肌肉”解耦）**：
+  * **Agent 编排层（Brain）**：如 **LangGraph Checkpointer**（节点边界快照到 Postgres，原生支持 `interrupt()` 挂起与 Human-in-the-Loop 审批恢复）或自研 Harness Runtime；
+  * **持久化执行引擎（Muscle）**：**Temporal / Restate / DBOS**——将每次 LLM 调用与 Tool 执行记录为不可变 Event History / Journal。进程崩溃或等待人工审批时彻底释放算力，恢复时通过**确定性 Replay** 精准重建执行现场，保证已完成的外部副作用幂等不重放；
+  * **生产落地范式**：执行到决策阈值 → 持久化挂起释放计算资源 → 外部 Webhook / 审批信号到达 → 按 Thread ID 重新唤醒续跑。
