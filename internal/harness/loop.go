@@ -32,6 +32,7 @@ type Config struct {
 	EnableGuardrails       bool
 	EnableVerifyGate       bool
 	EnableSkills           bool   // enable progressive-disclosure domain skills & bound deterministic local tools
+	SkillMode              string // "none" (default) | "hooks" (event-driven domain-agnostic meta-skills) | "domain" (legacy domain skills + local tools)
 	SkillsDir              string // optional external skills directory for hot-override
 	EnableSubagents        bool   // enable concurrent run_subagents fan-out tool (depth 0 only)
 	MaxSubagentConcurrency int    // max concurrent sub-agents per batch (default 4)

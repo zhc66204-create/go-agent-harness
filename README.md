@@ -86,8 +86,9 @@ go-agent-harness/
 │   │   └── router_test.go               # 2 race unit tests
 │   ├── skills/
 │   │   ├── registry.go                  # Progressive-disclosure YAML-frontmatter Skill Registry + external --skills-dir hot-override
+│   │   ├── hooks.go                     # v10 Event-Driven Domain-Agnostic Runtime Skill Hooks (--skill-mode hooks, 0 local tools)
 │   │   ├── builtin/                     # airline_sop.md, retail_sop.md
-│   │   └── registry_test.go             # Skill loading, matching & override unit test
+│   │   └── registry_test.go, hooks_test.go # Registry & domain-agnostic event hook unit tests
 │   ├── service/
 │   │   ├── ledger.go                    # Session Entity Ledger (auto-parsed from read/write tool JSON)
 │   │   ├── tools.go                     # 3 deterministic Go local tools (policy_check_action, calc_service_math, service_checklist)
@@ -173,6 +174,8 @@ Using `--serve-stdio` + `tau2_adapter/`, the exact same compiled Go binary runs 
 | **Retail `test` (20)** | Bare vs CS v3 | **13/15 (86.7%)** vs 12/15 (80.0%) | Write 91.7% vs 87.5% | \$0.2682 vs \$0.3734 | 93.9% vs **95.1%** | 3-Axis Auditor caught `LOCAL_TOOL_BLOAT` (5.3/task) on `find_variant` |
 | **Airline `train` (30): v1 → v3** | Orthogonal Tools + P0 Pre-Write Gate | 22/25 (88.0%) | Write **62.5% → 75.0% (+12.5%)** | **\$0.54 → \$0.47 (-14%)** | **95.4%** | Local calls **126 → 49 (-61%)**, **P0 = 0**, **Premature Transfers = 0** |
 | **Retail `train` (20): v2** | Orthogonal Tools + `find_variant` | **12/13 (92.3%)** | **100.0% / 94.7%** | \$0.4095 | **95.0%** | Fixed multi-item variant confusion (`Task 20` 0→1) |
+| **v10 3-Domain `train` (36 valid)** | **Bare → Hook v3** (`--skill-mode hooks`, 0 local tools) | 27/36 (75.0%) → **35/36 (97.2%)** | Airline 100% / Retail 100% / Telecom 99.2% | \$0.6959 → \$0.7502 (**\$0.0214/pass, -17%**) | 94.5% | Zero domain hardcoding; P0 1→**0**; Telecom 53.3%→**93.3%** |
+| **v10 3-Domain `test` (49 valid, blind)** | **Bare → Hook v3** (Airline 19 + Retail 15 + Telecom 15) | 35/49 (71.4%) → **42/49 (85.7%, +14.3%)** | Telecom Write 89.9% → **100.0%** | \$0.6958 → \$0.7303 (**\$0.0174/pass, -12.5%**) | **95.3%** | **Telecom `test` 40.0% → 100.0% (15/15, `DOMINATES`: -0.8 steps, -\$0.0037)** |
 
 ---
 

@@ -101,7 +101,8 @@ def main() -> None:
     parser.add_argument("--num-tasks", type=int, default=20)
     parser.add_argument("--num-trials", type=int, default=1)
     parser.add_argument("--max-concurrency", type=int, default=5)
-    parser.add_argument("--enable-skills", action="store_true", help="Enable dedicated CS skills + deterministic local tools + pre-write gate")
+    parser.add_argument("--enable-skills", action="store_true", help="Enable legacy domain skills + deterministic local tools + pre-write gate")
+    parser.add_argument("--skill-mode", default="", choices=["", "none", "hooks", "domain"], help="Skill loading mode: none | hooks (event-driven domain-agnostic) | domain")
     parser.add_argument("--model-mode", default="fixed", choices=["fixed", "auto", "always-reason"])
     parser.add_argument("--save-to", default=None)
     args = parser.parse_args()
@@ -116,10 +117,12 @@ def main() -> None:
     if "go_harness" not in registry.get_agents():
         registry.register_agent_factory(create_go_harness_tau_agent, name="go_harness")
 
-    os.environ["HARNESS_ENABLE_SKILLS"] = "1" if args.enable_skills else "0"
+    effective_skill_mode = args.skill_mode or ("domain" if args.enable_skills else "none")
+    os.environ["HARNESS_ENABLE_SKILLS"] = "1" if effective_skill_mode == "domain" else "0"
+    os.environ["HARNESS_SKILL_MODE"] = effective_skill_mode
     os.environ["HARNESS_MODEL_MODE"] = args.model_mode
 
-    mode_tag = "cs_skills" if args.enable_skills else "bare"
+    mode_tag = {"none": "bare", "hooks": "skill_hooks", "domain": "cs_skills"}[effective_skill_mode]
     split_tag = args.task_split or "all"
     save_name = args.save_to or f"tau2_{args.domain}_{split_tag}_{mode_tag}_{args.num_tasks}"
     out_dir = REPO_ROOT / "results" / "tau2_runs" / save_name

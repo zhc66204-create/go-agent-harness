@@ -61,6 +61,7 @@ func (r *Runner) ServeStdio(ctx context.Context, in io.Reader, out io.Writer) er
 		modRouter        *router.Router
 		comp             compaction.Compactor
 		ledger           *service.Ledger
+		skillHooks       *skills.HookEngine
 		toolCallIDToName = make(map[string]string)
 		summary          = &RunSummary{}
 		step             = 0
@@ -107,8 +108,22 @@ func (r *Runner) ServeStdio(ctx context.Context, in io.Reader, out io.Writer) er
 				fmt.Fprintf(&sysBuilder, "\n\n<policy>\n%s\n</policy>", strings.TrimSpace(req.DomainPolicy))
 			}
 
-			// Progressive-disclosure Domain Skills + Dynamic Local Tool Binding + Entity Ledger
-			if r.Cfg.EnableSkills {
+			// Determine skill mode: "hooks" (event-driven domain-agnostic runtime hooks, 0 local tools),
+			// "domain" (legacy domain skills + local tools), or "none" (bare).
+			skillMode := strings.ToLower(strings.TrimSpace(r.Cfg.SkillMode))
+			if skillMode == "" {
+				if r.Cfg.EnableSkills {
+					skillMode = "domain"
+				} else {
+					skillMode = "none"
+				}
+			}
+
+			switch skillMode {
+			case "hooks":
+				skillHooks = skills.NewHookEngine(toolDefs)
+			case "domain":
+				// Progressive-disclosure Domain Skills + Dynamic Local Tool Binding + Entity Ledger
 				if skillReg, sErr := skills.NewRegistry(r.Cfg.SkillsDir); sErr == nil {
 					if idx := skillReg.RenderIndex(); idx != "" {
 						fmt.Fprintf(&sysBuilder, "\n\n%s", idx)
@@ -127,10 +142,10 @@ func (r *Runner) ServeStdio(ctx context.Context, in io.Reader, out io.Writer) er
 						toolDefs = append(toolDefs, localDefs...)
 						summary.SkillsLoaded = append(summary.SkillsLoaded, matched.Name)
 						emit(TraceEvent{
-							Step: 0,
+							Step:  0,
 							Event: "skill_loaded",
-							Tool: matched.Name,
-							Note: fmt.Sprintf("trigger=auto_match domain=%s bound_tools=%d", domain, len(localDefs)),
+							Tool:  matched.Name,
+							Note:  fmt.Sprintf("trigger=auto_match domain=%s bound_tools=%d", domain, len(localDefs)),
 						})
 					}
 				}
@@ -169,8 +184,21 @@ func (r *Runner) ServeStdio(ctx context.Context, in io.Reader, out io.Writer) er
 			step++
 			summary.Steps = step
 
-			// Append incoming user or tool messages from external orchestrator & feed Session Entity Ledger.
+			// Append incoming user or tool messages from external orchestrator & feed Session Entity Ledger
+			// or Event-Driven Runtime Skill Hooks (zero extra tools, zero extra turns).
 			for _, m := range req.Messages {
+				if m.Role == "user" && skillHooks != nil {
+					if inj := skillHooks.OnUserMessage(m.Content); inj != nil {
+						m.Content = strings.TrimSpace(m.Content) + "\n\n" + wrapSystemReminder(inj.Body)
+						summary.SkillsLoaded = append(summary.SkillsLoaded, inj.Name)
+						emit(TraceEvent{
+							Step:  step,
+							Event: "skill_hook_injected",
+							Tool:  inj.Name,
+							Note:  inj.Reason,
+						})
+					}
+				}
 				if m.Role == "tool" {
 					tName := m.Name
 					if tName == "" {
@@ -178,6 +206,18 @@ func (r *Runner) ServeStdio(ctx context.Context, in io.Reader, out io.Writer) er
 					}
 					if ledger != nil && tName != "" {
 						ledger.IngestToolOutput(tName, m.Content)
+					}
+					if skillHooks != nil {
+						if inj := skillHooks.OnToolOutput(tName, m.Content); inj != nil {
+							m.Content = strings.TrimSpace(m.Content) + "\n\n" + wrapSystemReminder(inj.Body)
+							summary.SkillsLoaded = append(summary.SkillsLoaded, inj.Name)
+							emit(TraceEvent{
+								Step:  step,
+								Event: "skill_hook_injected",
+								Tool:  inj.Name,
+								Note:  inj.Reason,
+							})
+						}
 					}
 					if strings.Contains(strings.ToLower(m.Content), "error:") || strings.Contains(strings.ToLower(m.Content), "invalid") {
 						errStreak++
@@ -312,6 +352,25 @@ func (r *Runner) ServeStdio(ctx context.Context, in io.Reader, out io.Writer) er
 					}
 				}
 
+				// 2b. Event-driven Pre-Escalation Audit (hooks mode only, fires at most once before transfer).
+				if skillHooks != nil && len(msg.ToolCalls) > 0 {
+					if inj := skillHooks.OnBeforeToolCalls(msg.ToolCalls); inj != nil {
+						summary.SkillsLoaded = append(summary.SkillsLoaded, inj.Name)
+						emit(TraceEvent{
+							Step:  step,
+							Event: "skill_hook_intercept",
+							Model: activeModel,
+							Tool:  inj.Name,
+							Note:  inj.Reason,
+						})
+						messages = append(messages, llm.Message{
+							Role:    "user",
+							Content: wrapSystemReminder(inj.Body),
+						})
+						continue
+					}
+				}
+
 				// 3. Guardrail: detect identical repeated external tool call loops and nudge once.
 				if r.Cfg.EnableGuardrails && len(msg.ToolCalls) > 0 {
 					repeated := false
@@ -339,6 +398,9 @@ func (r *Runner) ServeStdio(ctx context.Context, in io.Reader, out io.Writer) er
 				}
 				for _, tc := range msg.ToolCalls {
 					toolCallIDToName[tc.ID] = tc.Function.Name
+				}
+				if skillHooks != nil && len(msg.ToolCalls) > 0 {
+					skillHooks.RecordToolCalls(msg.ToolCalls)
 				}
 				messages = append(messages, msg)
 				finalMsg = msg

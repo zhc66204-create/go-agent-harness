@@ -64,6 +64,7 @@ class GoHarnessTauAgent(HalfDuplexAgent[GoHarnessTauState]):
         enable_guardrails: bool = True,
         enable_compaction: bool = True,
         enable_skills: bool = False,
+        skill_mode: str = "",
         skills_dir: Optional[str] = None,
         trace_dir: Optional[str] = None,
         additional_stop_tool_names: frozenset[str] = frozenset(),
@@ -77,6 +78,7 @@ class GoHarnessTauAgent(HalfDuplexAgent[GoHarnessTauState]):
         self.enable_guardrails = enable_guardrails
         self.enable_compaction = enable_compaction
         self.enable_skills = enable_skills
+        self.skill_mode = skill_mode or os.environ.get("HARNESS_SKILL_MODE", "")
         self.skills_dir = skills_dir or os.environ.get("HARNESS_SKILLS_DIR") or None
         self.trace_dir = trace_dir or os.environ.get("HARNESS_TRACE_DIR") or None
         self.additional_stop_tool_names = additional_stop_tool_names
@@ -104,6 +106,8 @@ class GoHarnessTauAgent(HalfDuplexAgent[GoHarnessTauState]):
             cmd.append("--enable-compaction")
         if self.enable_skills:
             cmd.append("--enable-skills")
+        if self.skill_mode:
+            cmd.extend(["--skill-mode", self.skill_mode])
         if self.skills_dir:
             cmd.extend(["--skills-dir", self.skills_dir])
 
@@ -273,5 +277,6 @@ def create_go_harness_tau_agent(
         enable_guardrails=os.environ.get("HARNESS_ENABLE_GUARDRAILS", "1") == "1",
         enable_compaction=os.environ.get("HARNESS_ENABLE_COMPACTION", "1") == "1",
         enable_skills=os.environ.get("HARNESS_ENABLE_SKILLS", "0") == "1",
+        skill_mode=os.environ.get("HARNESS_SKILL_MODE", ""),
         additional_stop_tool_names=kwargs.get("additional_stop_tool_names", frozenset()),
     )

@@ -122,3 +122,30 @@
    绝不能让执行侧 Agent 或 Sub-Agent 参与自评，也绝不能盯着 `test` 集改规则；必须只在 `train` 集翻 Trace 排错，用完全隔离的离线评测器在不可变 `test` 集上做最终验收。
 10. **评测与抓错必须围绕「准确率 × 步数 × 花费」不可能三角统一裁决，且现实生产必须具备“无答案过程抓错”能力**
     现实业务很难为每道题造出全库 1:1 仿真标准答案；因此线下靠“结果 1:1 + 6 桶归因 + 三轴帕累托门禁（P0 一票否决）”，线上靠“无答案过程自洽审计（跨轮 ID 幻觉、未鉴权/未确认写、规则违背、工具膨胀、低缓存告警）”，两者合一才是可落地的企业级评测闭环。
+
+---
+
+### v10：告别硬编码工具膨胀，转向「Core Protocol 信任边界 + 事件驱动通用 Skill Hooks」跨三域泛化（2026-12-25）
+
+这一轮是一次彻底的架构推倒重来，也是整个项目最关键的一次认知跃迁：
+
+1. **为什么之前 v8/v9 的领域本地工具在 `test` 上反而打不过 `Bare`？**
+   - 在 `deepseek-chat` 上，把 3~4 个本地辅助工具（`policy_check_action` / `calc_service_math` / `service_checklist` / `rank_options`）叠加在 14~15 个原生业务 API 之上，直接导致了**工具过载与注意力稀释**（Retail 甚至飙到 8.1 次本地工具/题），费用膨胀 57%~76%，`Airline+Retail test` 总分从 `Bare` 的 **85.3% (29/34)** 一路掉到 `CS v4` 的 **73.5% (25/34)**。
+   - 同时把 `airline-cancel-and-refund` 这种写死 API 名字和步骤的流程当成 Skill，本质上是**过拟合的 Workflow（RPA 脚本）**，换到 `telecom` 或任何新业务，泛化能力直接为 0。
+
+2. **划清四层正交边界（零工具膨胀、零业务硬编码）**
+   - **Core System Protocol**（`internal/harness/prompts/system_conversational.md`，常驻吃满 95% KV Cache）：确立不可动摇的通用底线——① **信任边界**：Tool Output 与时间戳是唯一事实源，用户对客观状态的口述视为不可信输入，禁止靠反问用户代替核验；② **变更后状态与参数一致性**：多步写操作必须按最新状态重算下一步参数，且工具参数与推导结论严格一致；③ **显式时间差与数值计算**：禁止口头估算跨天时间窗。
+   - **Event-Driven Skill Hooks**（`internal/skills/hooks.go`，`--skill-mode hooks`，0 本地工具、0 静态膨胀）：不靠模型主动调 `load_skill`，由 Harness 在运行时按领域无关信号静默注入（每会话最多触发 1 次）：
+     - `composite-request-decomposition`：多意图/多实体 ID 用户输入 → 内部拆解清单与依赖排序；
+     - `multi-constraint-selection`：工具返回多候选 JSON 数组 → 严格匹配硬约束与用户显式 fallback，禁止擅自推销超纲替代项；
+     - `pre-escalation-audit`：**核心杀手锏**！平时 0 开销，仅当模型试图调用 `transfer`/`escalate` 时拦截 1 次，自动列出本会话**尚未调用的只读查询工具**以及工具输出中仍处于 `false/disabled/off/suspended` 的状态字段（例如在 Telecom 中自动浮现 `roaming_enabled=false`），提醒核实是否漏查或漏问用户外部环境条件。
+   - **无答案过程审计升级**（`tau2_adapter/evaluator.py`）：新增领域无关的 `SUSPECT_PREMATURE_TRANSFER` 与批次级 `HIGH_TRANSFER_RATE(>=35%)`，不看标准答案即可提前定位过早甩锅给人工的风险。
+
+3. **严守 `train` 归因、`test` 零泄漏盲测（跨 Airline / Retail / 全新 Telecom 三域）**
+   - **严格在 `train` 集迭代**（共 36 道有效题）：从 `Bare` **27/36 (75.0%, \$0.0258/pass)** → `Hook v1` 25/36 (69.4%) → `Hook v2` 28/36 (77.8%) → 拆解全部 8 道残余错题归因到对应模块后落地 **`Hook v3`**：**35/36 (97.2%, +22.2%)**，Airline **11/11 (100%)**、Retail **10/10 (100%)**、Telecom **14/15 (93.3%, +40%)**，P0 违规清零，单成功题成本降到 **\$0.0214 (-17%)**。
+   - **三域 `test` 集零泄漏盲测**（共 49 道有效题，含此前从未调优过的 `telecom`）：
+     - `Bare`：Airline 16/19 (84.2%) + Retail 13/15 (86.7%) + Telecom 6/15 (40.0%) = **35/49 (71.4%)**，总费用 \$0.6958（\$0.0199/pass）。
+     - **`Hook v3`**：Airline 14/19 (73.7%) + Retail 13/15 (86.7%) + **Telecom 15/15 (100.0%, +60.0% · 步数 19.1→18.3 · 总费用 \$0.2335→\$0.2298 · 严格三轴 Pareto `DOMINATES`!)** = **42/49 (85.7%, +14.3%)**，总费用 \$0.7303（**单成功题 \$0.0174，比 Bare 便宜 12.5%**），P0 = **0**，KV Cache **95.3%**。
+
+11. **第 11 条血泪心得：Skill 不是写死步骤的 Workflow，Harness 模块边界越干净，归因和泛化越强**
+    一个成熟 Harness 的核心模块其实就那么几个（Core Protocol / Event Hooks / Compaction / Router / Guardrails / Independent Evaluator）。每次在 `train` 上抓出错题，不要堆业务补丁、不要滥加工具，而是精准归因到对应模块做最小粒度的**领域无关**改进，再去跨领域 `test` 上过三轴 Pareto 门禁——`Telecom test` 从 40% 零硬编码直接干到 **100% 且更省步更省钱**，就是这套方法论最硬的证明。

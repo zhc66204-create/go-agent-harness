@@ -40,7 +40,7 @@ def _extract_actual_writes(sim: dict[str, Any]) -> list[dict[str, Any]]:
     return writes
 
 
-def _audit_single_process(sim: dict[str, Any]) -> dict[str, list[str]]:
+def _audit_single_process(sim: dict[str, Any], batch_read_tools: set[str] | None = None) -> dict[str, list[str]]:
     """Reference-Free Process Auditor: inspects ONLY messages/tool_calls/tool_outputs (ZERO ground truth!).
     Returns process issues grouped cleanly by the 3 Triangle axes: accuracy, steps, cost."""
     issues: dict[str, list[str]] = {"accuracy": [], "steps": [], "cost": []}
@@ -83,9 +83,15 @@ def _audit_single_process(sim: dict[str, Any]) -> dict[str, list[str]]:
                     continue
 
                 # ---- Write-action reference-free process checks (Accuracy & Safety axis) ----
-                if tname == "transfer_to_human_agents":
+                if tname == "transfer_to_human_agents" or "escalat" in tname.lower():
                     if not seen_reads:
                         issues["accuracy"].append("PREMATURE_TRANSFER_NO_LOOKUP")
+                    elif batch_read_tools and len(batch_read_tools) >= 2:
+                        missed = sorted(batch_read_tools - seen_reads)
+                        if len(missed) >= 1 and len(seen_reads) <= 2:
+                            issues["accuracy"].append(
+                                f"SUSPECT_PREMATURE_TRANSFER(uncalled_reads={missed[:4]})"
+                            )
                     continue
 
                 # 1. Blind write / missing prerequisite
@@ -231,17 +237,38 @@ def analyze_run(run_dir: Path, reference_free_only: bool = False) -> dict[str, A
     msg_counts: list[int] = []
     durations: list[float] = []
 
+    # Collect domain-agnostic union of agent read-only tools observed across this batch (zero ground truth!)
+    batch_read_tools: set[str] = set()
+    for s in valid:
+        for m in s.get("messages") or []:
+            if m.get("role") == "assistant":
+                for tc in m.get("tool_calls") or []:
+                    tname = tc.get("name", "")
+                    if tname and not is_write_action(tname) and tname not in ("calculate", "think"):
+                        batch_read_tools.add(tname)
+
+    transfer_count = 0
     for s in valid:
         tid = str(s.get("task_id", "?"))
         msg_counts.append(len(s.get("messages") or []))
         durations.append(float(s.get("duration", 0.0) or 0.0))
-        p_issues = _audit_single_process(s)
+        if any(
+            (tc.get("name") == "transfer_to_human_agents" or "escalat" in (tc.get("name") or "").lower())
+            for m in (s.get("messages") or [])
+            if m.get("role") == "assistant"
+            for tc in (m.get("tool_calls") or [])
+        ):
+            transfer_count += 1
+        p_issues = _audit_single_process(s, batch_read_tools=batch_read_tools)
         for x in p_issues["accuracy"]:
             proc_acc_flags[x.split("(")[0]] += 1
         for x in p_issues["steps"]:
             proc_step_flags[x.split("(")[0]] += 1
         if p_issues["accuracy"] or p_issues["steps"]:
             flagged_tasks.append({"task_id": tid, "accuracy_flags": p_issues["accuracy"], "step_flags": p_issues["steps"]})
+
+    if valid and (transfer_count / len(valid)) >= 0.35:
+        proc_acc_flags[f"HIGH_TRANSFER_RATE({transfer_count}/{len(valid)})"] += 1
 
     # 2. Go Harness Telemetry (Steps & Cost axes — also 100% reference-free!)
     go_dir = run_dir / "go_traces"

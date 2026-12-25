@@ -36,6 +36,7 @@ func main() {
 		enableGuardrails = flag.Bool("enable-guardrails", false, "Exp 2: enable 7-tool ACI & loop/timeout circuit breaker")
 		enableVerifyGate = flag.Bool("enable-verify-gate", false, "Exp 3: enable workspace mutation tracking & verify-before-finish gate")
 		enableSkills     = flag.Bool("enable-skills", os.Getenv("HARNESS_ENABLE_SKILLS") == "1", "Enable progressive-disclosure domain skills and bound deterministic local tools")
+		skillMode        = flag.String("skill-mode", envOr("HARNESS_SKILL_MODE", ""), "Skill loading mode: none | hooks (event-driven domain-agnostic) | domain (legacy)")
 		skillsDir        = flag.String("skills-dir", envOr("HARNESS_SKILLS_DIR", ""), "Optional external directory for hot-overriding domain skills")
 		enableSubagents  = flag.Bool("enable-subagents", os.Getenv("HARNESS_ENABLE_SUBAGENTS") == "1", "Enable concurrent sub-agent fan-out tool (run_subagents)")
 		subagentConc     = flag.Int("subagent-concurrency", 4, "Max concurrent sub-agents per batch")
@@ -83,6 +84,7 @@ func main() {
 		EnableGuardrails:       *enableGuardrails,
 		EnableVerifyGate:       *enableVerifyGate,
 		EnableSkills:           *enableSkills,
+		SkillMode:              *skillMode,
 		SkillsDir:              *skillsDir,
 		EnableSubagents:        *enableSubagents,
 		MaxSubagentConcurrency: *subagentConc,
