@@ -1,5 +1,7 @@
 # go-agent-harness
 
+English | [简体中文](README_CN.md)
+
 [![HuggingFace Dataset](https://img.shields.io/badge/🤗%20Dataset-go--agent--harness--trajectories-yellow)](https://huggingface.co/datasets/haicha-aaa/go-agent-harness-trajectories)
 
 A zero-dependency, production-oriented **Go Agent Runtime / Harness** built from scratch using only the Go standard library, engineered for controlled ablation studies and cross-domain benchmarking across **Terminal-Bench 2.0** (Linux/DevOps), **SWE-bench Verified** (large-repo bug fixing), and **Sierra τ-bench / `tau2-bench`** (enterprise Retail, Airline & Telecom SOP customer service).
