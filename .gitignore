@@ -1,5 +1,6 @@
 bin/
 results/
+hf_dataset/
 .env
 *.log
 __pycache__/
