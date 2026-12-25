@@ -6,7 +6,7 @@
 
 一个**零外部依赖、纯 Go 标准库从零手搭**的生产级 **Agent Runtime / Harness**。同一份静态二进制横跨三大公开基准做严格消融与跨领域泛化验证：**Terminal-Bench 2.0**（Linux/DevOps 容器排障）、**SWE-bench Verified**（开源大仓修 Bug）与 **Sierra `tau2-bench`**（非代码企业客服：Airline / Retail / Telecom 三域）。
 
-> 完整架构思考、4 次核心大迭代与面试复盘心得：[docs/ITERATION_NOTES.md](docs/ITERATION_NOTES.md)
+> 完整架构思考、4 次核心大迭代与工程实践心得：[docs/ITERATION_NOTES.md](docs/ITERATION_NOTES.md)
 
 ---
 
@@ -36,7 +36,7 @@
 ```text
 go-agent-harness/
 ├── cmd/harness/main.go                  # CLI 入口（支持 --serve-stdio, --skill-mode, --stop-mode, --model-mode）
-├── docs/ITERATION_NOTES.md              # 完整架构复盘、4 次大迭代 STAR 总结与三大标杆 Harness 深度拆解
+├── docs/ITERATION_NOTES.md              # 完整架构复盘、4 次大迭代总结与三大标杆 Harness 深度拆解
 ├── internal/
 │   ├── harness/                         # Runner、5 层洋葱中间件、--serve-stdio 对话桥接、并发 Sub-Agent、Prompt 隔离
 │   ├── compaction/                      # 两阶段混合压缩（Spill-on-Mask + LLMSummary/RuleCheckpoint）
