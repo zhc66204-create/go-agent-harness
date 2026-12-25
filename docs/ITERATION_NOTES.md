@@ -90,34 +90,58 @@
 
 ---
 
-## 四、生产级进阶三大难题与业界主流方案调研（面试延伸思考）
+## 四、三大标杆 Agent Harness 深度拆解：Claude Code / OpenAI Codex / Google Antigravity
 
-上述实践已覆盖单会话执行、压缩、路由、Skill Hook 与评测闭环；如果进一步走向大规模生产，还有 3 个公认的硬核难题，以下是目前业界主流架构与选型思路：
+单会话执行、压缩、路由与评测闭环跑通后，走向大规模生产还会遇到 **跨会话长期记忆、安全沙箱与权限隔离、长时间异步运行** 三大难题。下面拆解目前业界最具代表性的三家标杆系统是怎么落地的（附带与我们自研 `go-agent-harness` 的对照思考）：
 
-### 1. 跨会话长期记忆（Cross-Session Memory）
-* **核心痛点**：把历史对话无脑全量 RAG 会导致旧事实冲突、上下文污染和 KV Cache 失效；记忆系统必须解决**分层存储、事实覆盖更新、遗忘衰减与防污染**。
-* **业界主流方案**：
-  * **三层记忆模型**：Working Memory（当前会话核心上下文）+ Episodic Memory（时间线事件日志）+ Semantic Memory（结构化偏好/事实）。
-  * **三大代表路线**：
-    * **Mem0（向量 + 事实提取中间件）**：在对话链路中自动抽取、去重和更新结构化事实，适合轻量用户/项目画像；
-    * **Zep / Graphiti（时间轴知识图谱 Temporal KG）**：给每条事实打有效时间窗（Validity Period），天然解决“旧规范已被新规范覆盖”的事实冲突（Fact Succession）；
-    * **Letta / MemGPT（OS 分页型自管理内存）**：把上下文窗口当 RAM、外部存储当磁盘，提供内存读写工具由 Agent 自主分页换入换出，适合超长周期自主 Agent；
-    * **Coding Agent 混合实践（Claude Code / Cursor）**：静态仓库规则（`CLAUDE.md` / `AGENTS.md`）+ 外部动态记忆（MCP/Mem0）+ 空闲期后台整理遗忘（“Dreaming”机制，合并冗余、清理过期记忆）。
+### 全景对比总表
 
-### 2. 安全沙箱与权限隔离（Sandbox Isolation）
-* **核心痛点**：Agent 会动态生成并执行任意代码，必须按**威胁模型（本机开发 vs 云端多租户）**选择隔离层级，不能只靠应用层黑名单。
-* **业界主流方案（从轻到重）**：
-  * **本机开发态（防误删 & Prompt 注入）—— OS 级进程沙箱（零冷启动）**：
-    * **OpenAI Codex CLI**：Linux 默认 `Landlock + seccomp-bpf`，macOS 用 `Seatbelt`，Windows 用 `AppContainer`；
-    * **Anthropic Claude Code（本地）**：`bubblewrap + seccomp` 限制文件系统与系统调用。
-  * **云端多租户（绝对防内核逃逸）—— 硬件虚拟化 / 用户态内核**：
-    * **MicroVM（Firecracker / Kata）**：**E2B、Modal、Fly.io** 的标配，独立 Guest 内核 + 亚秒级冷启动；
-    * **用户态内核（gVisor）**：拦截所有 syscall 不直触宿主机内核（如 Claude 云端执行环境）。
-  * **四条通用安全红线**：文件系统只允许写工作区、网络出口白名单（防 SSRF 访问云元数据 `169.254.169.254` 和外泄）、**密钥绝不注入沙箱环境变量**、严格 `cgroups` / 超时防 fork 炸弹。
+| 维度 | **Claude Code (Anthropic)** | **Codex CLI / Cloud (OpenAI)** | **Google Antigravity** |
+| :--- | :--- | :--- | :--- |
+| **跨会话记忆** | 分层 `CLAUDE.md`（人写）+ Auto Memory `~/.claude/projects/<proj>/memory/MEMORY.md`（AI 写，索引限前 200 行/25KB + 主题文件按需读） | 分层 `AGENTS.md`（目录树继承，默认 32 KiB 预算上限）+ Rollout JSONL 历史日志（偏克制，重显式指令） | **Knowledge Items**（跨会话沉淀架构/排障知识）+ 独立目录 **Artifacts**（Plan/Diff/证据持久化）+ 完整 `transcript.jsonl` |
+| **本地安全沙箱** | macOS `Seatbelt` (`sandbox-exec`)；Linux/WSL2 **`bubblewrap` (`bwrap`) + `socat`** 网络代理；支持审批逃逸 | Rust 原生内核隔离：Linux **`Landlock` + `seccomp-bpf`**，macOS `Seatbelt`，Win `AppContainer`；三档模式与审批正交 | **默认沙箱优先**（仅可写工作区与 `/tmp`，默认断网）；仅单条需联网/鉴权命令申请 `BypassSandbox` 人工审批；独立 **Browser Sandbox** 隔离网页与宿主机 |
+| **云端隔离** | Claude Web 云端使用 **gVisor**（用户态内核拦截 syscall） | **Codex Cloud** 独立临时容器，装完依赖后**彻底切断外网** | 云端/后台隔离工作区 + 独立 `share` / `branch` Git Worktree 隔离并发子任务 |
+| **长程运行 & 续跑** | 全量 JSONL 会话日志 + `--resume`/`--continue` 断点续跑 + `/compact` 压缩 + 后台子任务 | 本地 Rollout JSONL + `codex resume`；重型长任务卸载到 **Codex Cloud** 异步容器跑完自动提 PR | **事件驱动响应式唤醒（Reactive Wakeup，零轮询）** + 后台 Daemon/任务管理 + 定时 **Automations** + 里程碑 **Artifacts** 异步人机协同 |
+| **确定性控制面** | `~/.claude/settings.json` **Hooks**（`PreToolUse` / `PostToolUse` 强制拦截/格式化） | 内核级策略 + `--sandbox` 与 `--ask-for-approval` 正交控制 | 隐藏系统消息校验（如浏览器 `HOST_FACTS` 防子 Agent 幻觉）+ 自定义权限门禁 |
 
-### 3. 长时间运行与持久化执行（Long-Running Durable Execution）
-* **核心痛点**：普通内存 `while` 循环和只存聊天记录解决不了“任务跑 2 小时中途容器被驱逐 / API 429 限流 / 等待人工审批 3 天”后的无损恢复，更防不住恢复时**重复触发外部副作用**（重复扣款、重复发消息）。
-* **业界主流方案（“大脑”与“肌肉”解耦）**：
-  * **Agent 编排层（Brain）**：如 **LangGraph Checkpointer**（节点边界快照到 Postgres，原生支持 `interrupt()` 挂起与 Human-in-the-Loop 审批恢复）或自研 Harness Runtime；
-  * **持久化执行引擎（Muscle）**：**Temporal / Restate / DBOS**——将每次 LLM 调用与 Tool 执行记录为不可变 Event History / Journal。进程崩溃或等待人工审批时彻底释放算力，恢复时通过**确定性 Replay** 精准重建执行现场，保证已完成的外部副作用幂等不重放；
-  * **生产落地范式**：执行到决策阈值 → 持久化挂起释放计算资源 → 外部 Webhook / 审批信号到达 → 按 Thread ID 重新唤醒续跑。
+---
+
+### 1. 跨会话长期记忆：三家为什么都拒绝“无脑全量向量 RAG”？
+如果把历史对话全塞进向量库，每次召回一堆过时片段，既会造成**旧事实覆盖新规范的冲突污染**，又会因为每轮注入内容漂移把 **KV Prompt Cache 命中率打成 0%**。三家的共同解法是 **“极短索引常驻 + 主题按需加载 + 显式预算上限”**：
+
+* **Claude Code（人机分离的双层文件记忆）**：
+  * **静态层（人写）**：用户级 `~/.claude/CLAUDE.md` + 仓库级 `CLAUDE.md`，会话启动时全文注入，作为固定前缀吃满 KV Cache；
+  * **动态层（AI 写，Auto Memory）**：AI 在排障/开发中发现的可复用经验，自动写入 `~/.claude/projects/<project>/memory/`。目录下有一个总索引 `MEMORY.md` 和多个主题文件，启动时**只加载索引前 ~200 行（约 25KB）**，具体主题由模型按需读取，彻底防止记忆膨胀污染主上下文。
+* **OpenAI Codex（极简显式指令优先）**：
+  * 核心靠仓库目录树里分层放置的 **`AGENTS.md`**（从根目录到子目录逐级叠加，硬性限制默认 32 KiB 预算），配合本地 Rollout JSONL 日志支持回溯和 `codex resume`，尽量减少黑盒隐式记忆带来的不可控漂移。
+* **Google Antigravity（Knowledge Items + Artifacts 双轨沉淀）**：
+  * 把跨会话可复用的项目架构、排障规律抽成结构化 **Knowledge Items**；同时把每次长任务的规划文档、架构图、代码验证证据沉淀为独立的 **Artifacts**（落在 `<appDataDir>/brain/<conversation-id>/`），既让人类通过产物异步 Review，也方便后续会话直接复用上下文。
+* **外部企业级扩展生态**：若需跨千人多端共享记忆，业界常接入 **Mem0**（事实抽取去重中间件）、**Zep / Graphiti**（带有效时间窗的 Temporal Knowledge Graph，专治事实过期冲突）或 **Letta / MemGPT**（OS 分页式自管理内存）。
+
+---
+
+### 2. 安全沙箱与权限隔离：按“威胁模型”做分层防御
+Agent 会实时生成并执行任意代码，靠 Prompt 劝模型“别执行 `rm -rf`”是毫无意义的，三家全部把安全边界下沉到了 **OS 内核 / 虚拟化层**：
+
+* **本地开发态（防误操作 & 间接 Prompt 注入，要求零冷启动）**：
+  * **OpenAI Codex CLI**：直接在 Rust 执行器里调 OS 原语——Linux 下用 **`Landlock`** 把文件读写锁死在目标仓库目录 + **`seccomp-bpf`** 在内核层过滤高危 syscall；macOS 调原生 **`Seatbelt`**；同时把 **沙箱权限**（`read-only` / `workspace-write` / `danger-full-access`）和 **人工审批策略**（`--ask-for-approval`）正交解耦。
+  * **Claude Code**：macOS 同样用原生 **`Seatbelt`**，Linux/WSL2 用轻量容器工具 **`bubblewrap` (`bwrap`)** 隔离文件系统，并用 **`socat`** 接管网络出口；同时通过 **`PreToolUse` / `PostToolUse` Hooks** 在工具执行前后跑确定性脚本（如硬拦 `git push --force`、写文件后强制格式化），把风控彻底与 AI 隔离。
+  * **Google Antigravity**：采用 **“默认沙箱优先 + 单步最小逃逸”**——命令默认在无网、仅限工作区可写的沙箱内自动静默运行（零打扰）；只有真正需要联网/鉴权的那一条命令才单独申请 `BypassSandbox` 人工放行（且按二进制前缀泛化审批，避免弹窗疲劳）。更关键的是**多模态物理隔离**：操作网页的 Browser Subagent 运行在独立的 `browser_sandbox` 中，完全没有宿主机 shell 和任意文件读权限，彻底切断“网页 Prompt 注入 → 读取本地 `~/.ssh` 密钥”的攻击链。
+* **云端多租户态（绝对防内核逃逸）**：
+  * **Codex Cloud**：每个任务起独立临时容器，**环境初始化装完依赖后直接断网**，从物理上掐断运行期 SSRF 和数据外泄；
+  * **Claude 云端 / 通用云沙箱**：采用 **gVisor**（用户态内核拦截 syscall）或 **Firecracker MicroVM**（如 **E2B / Modal**，独立 Guest 内核 + 亚秒级冷启动），并严守四条红线：**只写工作区、禁访问云元数据 `169.254.169.254`、密钥不进沙箱环境变量、cgroups 限资源防 fork 炸弹**。
+
+---
+
+### 3. 长时间运行与断点续跑：从“死循环”到“事件驱动 + 持久化执行”
+普通内存 `while` 循环跑 5 分钟没问题，但跑 2 小时遇到进程崩溃、API 429 限流或等待人类审批时就会前功尽弃，甚至恢复时**重复触发扣款/发邮件等外部副作用**：
+
+* **Claude Code & Codex CLI（本地 JSONL 溯源 + 云端异步卸载）**：
+  * 两者本地都采用 **Append-only JSONL 轨迹日志** 记录每一轮对话、工具入参与输出，支持 `claude --resume` / `codex resume` 从任意步骤拉起继续；
+  * 遇到耗时几十分钟的测试/大规模重构，**Codex Cloud** 直接把任务卸载到云端异步容器，绑定分支后台运行并在完成后自动提 PR，释放本地终端。
+* **Google Antigravity（事件驱动响应式唤醒 + Worktree 并发 + Artifacts 异步协作）**：
+  * **拒绝轮询（Reactive Wakeup）**：长耗时命令、并发 Subagent 和定时任务全部丢进后台，主 Agent 交出控制权进入零 Token 休眠，等后台完成或子 Agent 发消息时由运行时自动唤醒；
+  * **并发工作区隔离**：多 Subagent 并行改代码时分配独立 Git `share` / `branch` 工作区，避免互相踩文件；
+  * **人机异步解耦**：人类不用盯着每一步 tool call，而是通过 **Artifacts（Plan / Diff / 截图证据）** 在关键里程碑审阅拍板，配合定时 **Automations** 与长目标模式（`/goal`）实现跨夜无人值守推进。
+* **企业级超长任务底座（大脑与肌肉解耦）**：
+  * 当任务需要跨天/跨周运行且涉及强一致外部写操作时，业界标配是把 **Agent 编排层（Brain，如 LangGraph / 自研 Harness）** 架在 **分布式持久化执行引擎（Muscle，如 Temporal / Restate / DBOS）** 之上——每次 LLM 调用和 Tool 执行都写入不可变 Event Journal，容器被驱逐或等审批 3 天后释放全部算力，唤醒时通过**确定性 Replay** 精准重建现场且保证已完成的外部副作用严格幂等不重放。
